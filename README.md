@@ -44,8 +44,9 @@
 
 ## 📢 News
 
-- **[27/04/2026]**: 🌟 A **lightweight version** is now available! Thanks to [TracyLucia](https://github.com/TracyLucia) for contributing the lightweight version. Check out the [Lite-Apexnav](https://github.com/Robotics-STAR-Lab/ApexNav/tree/Lite-Apexnav) branch.
-- **[10/02/2026]**: ROS2 Jazzy support is now available! Thanks to [romaster93](https://github.com/romaster93) for contributing the ROS2 interface. Check out the [ros2-jazzy](https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy) branch.
+- **[21/12/2026]** 🚀 We used **Codex** to update and fix bugs in the [ROS 1](https://github.com/Robotics-STAR-Lab/ApexNav/tree/main) and [ROS 1 Lite](https://github.com/Robotics-STAR-Lab/ApexNav/tree/Lite-Apexnav) versions of ApexNav. We also released the [ROS 2](https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-latest) and [ROS 2 Lite](https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-lite) branches.
+- **[27/04/2026]** 🌟 Thanks to [TracyLucia](https://github.com/TracyLucia) for contributing the [first lightweight version of ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav/pull/42).
+- **[10/02/2026]** Thanks to [romaster93](https://github.com/romaster93) for the original ROS 2 port (`ros2-jazzy` is no longer in use).
 - **[10/12/2025]**: ApexNav released real world test example code. Check out the [Real World README](./real_world_test_example/README.md) for more details.
 - **[07/09/2025]**: ApexNav has been published in the Early Access area on [IEEE Xplore](https://ieeexplore.ieee.org/document/11150727).
 - **[22/08/2025]**: Release the main algorithm of ApexNav.
