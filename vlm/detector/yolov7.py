@@ -8,7 +8,8 @@ import torch
 from vlm.coco_classes import COCO_CLASSES
 from vlm.detector.detections import ObjectDetections
 
-from ..server_wrapper import ServerMixin, host_model, send_request, str_to_image
+from ..clients import YOLOv7Client as YOLOv7Client
+from ..server_wrapper import ServerMixin, host_model, str_to_image
 
 sys.path.insert(0, "yolov7/")
 try:
@@ -37,8 +38,8 @@ class YOLOv7:
         )
         self.half_precision = self.device.type != "cpu" and half_precision
         self.model = attempt_load(weights, map_location=self.device)  # load FP32 model
-        stride = int(self.model.stride.max())  # model stride
-        self.image_size = check_img_size(image_size, s=stride)  # check img_size
+        self.stride = int(self.model.stride.max())
+        self.image_size = check_img_size(image_size, s=self.stride)  # check img_size
         self.model = TracedModel(self.model, self.device, self.image_size)
         if self.half_precision:
             self.model.half()  # to FP16
@@ -46,13 +47,15 @@ class YOLOv7:
         # Warm-up
         if self.device.type != "cpu":
             dummy_img = torch.rand(
-                1, 3, int(self.image_size * 0.7), self.image_size
+                1, 3, self.image_size, self.image_size
             ).to(self.device)
             if self.half_precision:
                 dummy_img = dummy_img.half()
-            for i in range(3):
-                self.model(dummy_img)
+            with torch.inference_mode():
+                for _ in range(3):
+                    self.model(dummy_img)
 
+    @torch.inference_mode()
     def predict(
         self,
         image: np.ndarray,
@@ -71,16 +74,16 @@ class YOLOv7:
             classes (list): List of classes to filter by.
             agnostic_nms (bool): Whether to use agnostic NMS.
         """
+        if not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError("YOLOv7 expects an HxWx3 image")
         orig_shape = image.shape
-        print("yolov7 is detecting")
-        # Preprocess image
-        img = cv2.resize(
-            image,
-            (self.image_size, int(self.image_size * 0.7)),
-            interpolation=cv2.INTER_AREA,
-        )
-        img = letterbox(img, new_shape=self.image_size)[0]
-        img = img.transpose(2, 0, 1)  # BGR to RGB, to 3x416x416
+        # Habitat and ROS clients provide RGB images.  YOLOv7's model input is
+        # RGB as well, so preserve channel order and let letterbox maintain the
+        # original aspect ratio.
+        # E6E downsamples by 64. A 480-pixel input padded for stride 32
+        # fails when the feature pyramid concatenates the 7- and 8-cell maps.
+        img = letterbox(image, new_shape=self.image_size, stride=self.stride)[0]
+        img = img.transpose(2, 0, 1)
         img = np.ascontiguousarray(img)
 
         img = torch.from_numpy(img).to(self.device)
@@ -90,8 +93,7 @@ class YOLOv7:
             img = img.unsqueeze(0)
 
         # Inference
-        with torch.inference_mode():  # Calculating gradients causes a GPU memory leak
-            pred = self.model(img)[0]
+        pred = self.model(img)[0]
 
         # Apply NMS
         pred = non_max_suppression(
@@ -113,28 +115,6 @@ class YOLOv7:
         detections = ObjectDetections(
             boxes, logits, phrases, image_source=image, fmt="xyxy"
         )
-        return detections
-
-
-class YOLOv7Client:
-    def __init__(self, port: int = 12184):
-        self.url = f"http://localhost:{port}/yolov7"
-
-    def predict(
-        self,
-        image_numpy: np.ndarray,
-        agnostic_nms: bool = True,
-        conf_thres: float = 0.25,
-        iou_thres: float = 0.45,
-    ) -> ObjectDetections:
-        response = send_request(
-            self.url,
-            image=image_numpy,
-            agnostic_nms=agnostic_nms,
-            conf_thres=conf_thres,
-            iou_thres=iou_thres,
-        )
-        detections = ObjectDetections.from_json(response, image_source=image_numpy)
         return detections
 
 

@@ -22,7 +22,8 @@
 #include "visualization_msgs/Marker.h"
 #include "tf/transform_datatypes.h"
 
-#define inf 1 >> 30
+#include <cmath>
+#include <deque>
 
 // For comparing f
 class NodeComparator {
@@ -63,7 +64,7 @@ public:
   // }
   void insert(Eigen::Vector2i idx, int yaw_idx, int mani_angle_idx, NodePtr node)
   {
-    data_4d_.insert(std::make_pair(Eigen::Vector4i(idx(0), idx(1), yaw_idx, mani_angle_idx), node));
+    data_4d_[Eigen::Vector4i(idx(0), idx(1), yaw_idx, mani_angle_idx)] = node;
   }
 
   // NodePtr find(Eigen::Vector2i idx) {
@@ -100,17 +101,14 @@ public:
     end_state_.resize(5);
   }
 
-  ~KinoAstar()
-  {
-    for (int i = 0; i < allocate_num_; i++) delete path_node_pool_[i];
-  }
+  ~KinoAstar() = default;
   void init();
   void reset();
   int search(
       const Eigen::VectorXd& end_state, Eigen::VectorXd& start_state, Eigen::Vector3d& init_ctrl);
   void getKinoNode();
   Eigen::Vector4d evaluatePos(const double& t);
-  void kinoastarFlatPathPub(const std::vector<FlatTrajData> flat_trajs);
+  void kinoastarFlatPathPub(const std::vector<FlatTrajData>& flat_trajs);
   bool isCollisionPosYaw(const Eigen::Vector2d& pos, const double& yaw);
 
   double length_;
@@ -125,7 +123,7 @@ public:
   Eigen::VectorXd start_state_;  // x, y, yaw, steering_angle, velocity
   Eigen::Vector3d start_ctrl_;
   Eigen::VectorXd end_state_;
-  double totalTrajTime;
+  double totalTrajTime = 0.0;
   bool has_path_ = false;
 
 private:
@@ -160,7 +158,7 @@ private:
   ros::Publisher expandNodes_pub_;
   ros::Publisher kinoastarFlatPathPub_, kinoastarFlatTrajPub_;
 
-  std::vector<PathNodePtr> path_node_pool_;
+  std::deque<PathNode> path_node_pool_;
   NodeHashTable<PathNodePtr> expanded_nodes_;
   std::priority_queue<PathNodePtr, std::vector<PathNodePtr>, NodeComparator> open_set_;
 
@@ -206,10 +204,7 @@ private:
 
 inline double KinoAstar::normalizeAngle(const double& angle)
 {
-  double nor_angle = angle;
-  nor_angle -= (angle >= M_PI) * 2 * M_PI;
-  nor_angle += (angle <= -M_PI) * 2 * M_PI;
-  return nor_angle;
+  return angle - 2.0 * M_PI * std::floor((angle + M_PI) / (2.0 * M_PI));
 }
 }  // namespace apexnav_planner
 #endif

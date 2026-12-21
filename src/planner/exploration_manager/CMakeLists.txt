@@ -45,3 +45,6 @@ add_executable(exploration_node
 target_link_libraries(exploration_node
   ${catkin_LIBRARIES}
 )
+
+# Generate custom ROS interfaces before any consumer compiles their headers.
+add_dependencies(exploration_node ${catkin_EXPORTED_TARGETS})

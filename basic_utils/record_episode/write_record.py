@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def write_record(
@@ -39,8 +41,9 @@ def write_record(
         existing_content = ""
 
     updated_content = new_info + "\n" + existing_content
-    with open(file_path, "w", encoding="utf-8") as file:
-        file.write(updated_content)
+    with NamedTemporaryFile("w", encoding="utf-8", dir=Path(file_path).parent, delete=False) as tmp:
+        tmp.write(updated_content)
+    os.replace(tmp.name, file_path)
 
 
 def remove_all_indents(text):

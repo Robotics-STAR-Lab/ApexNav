@@ -4,12 +4,11 @@ from typing import Any, List, Optional
 import numpy as np
 import torch
 
+from ..clients import MobileSAMClient as MobileSAMClient
 from ..server_wrapper import (
     ServerMixin,
     bool_arr_to_str,
     host_model,
-    send_request,
-    str_to_bool_arr,
     str_to_image,
 )
 
@@ -34,42 +33,21 @@ class MobileSAM:
         mobile_sam.to(device=device)
         mobile_sam.eval()
         self.predictor = SamPredictor(mobile_sam)
+        # The server is single-threaded. Multiple boxes often share one RGB frame.
+        self._encoded_image = None
 
-    def segment_bbox(self, image: np.ndarray, bbox: List[int]) -> np.ndarray:
-        """Segments the object in the given bounding box from the image.
-
-        Args:
-            image (numpy.ndarray): The input image as a numpy array.
-            bbox (List[int]): The bounding box as a numpy array in the
-                format [x1, y1, x2, y2].
-
-        Returns:
-            np.ndarray: The segmented object as a numpy array (boolean mask). The mask
-                is the same size as the bbox, cropped out of the image.
-
-        """
-        print("mobile_sam is segmenting")
+    def segment_bbox(self, image: np.ndarray, bbox: List[int]):
+        """Return the full-image mask and IoU prediction, reusing only identical pixels."""
         with torch.inference_mode():
-            self.predictor.set_image(image)
-            masks, iou_predictions_np, _ = self.predictor.predict(
+            if self._encoded_image is None or not np.array_equal(image, self._encoded_image):
+                # Invalidate before encoding so a failed set_image cannot reuse stale features.
+                self._encoded_image = None
+                self.predictor.set_image(image)
+                self._encoded_image = image.copy()
+            masks, iou_predictions, _ = self.predictor.predict(
                 box=np.array(bbox), multimask_output=False
             )
-
-        print(f"iou_predictions_np: {iou_predictions_np}")
-
-        return masks[0], iou_predictions_np
-
-
-class MobileSAMClient:
-    def __init__(self, port: int = 12183):
-        self.url = f"http://localhost:{port}/mobile_sam"
-
-    def segment_bbox(self, image: np.ndarray, bbox: List[int]) -> np.ndarray:
-        response = send_request(self.url, image=image, bbox=bbox)
-        cropped_mask_str = response["cropped_mask"]
-        cropped_mask = str_to_bool_arr(cropped_mask_str, shape=tuple(image.shape[:2]))
-
-        return cropped_mask
+        return masks[0], iou_predictions
 
 
 if __name__ == "__main__":
@@ -84,7 +62,7 @@ if __name__ == "__main__":
     class MobileSAMServer(ServerMixin, MobileSAM):
         def process_payload(self, payload: dict) -> dict:
             image = str_to_image(payload["image"])
-            cropped_mask, iou_predictions_np = self.segment_bbox(image, payload["bbox"])
+            cropped_mask, _ = self.segment_bbox(image, payload["bbox"])
             cropped_mask_str = bool_arr_to_str(cropped_mask)
             return {"cropped_mask": cropped_mask_str}
 

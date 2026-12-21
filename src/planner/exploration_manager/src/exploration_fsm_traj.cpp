@@ -4,6 +4,8 @@
 #include <vis_utils/planning_visualization.h>
 #include <geometry_msgs/PoseWithCovarianceStamped.h>
 #include <tf/transform_datatypes.h>
+#include <algorithm>
+#include <cmath>
 
 namespace apexnav_planner {
 
@@ -229,6 +231,10 @@ TrajPlannerResult ExplorationFSMReal::callTrajectoryPlanner()
   Eigen::Vector2d goal_pos = expl_manager_->ed_->next_pos_;
   double goal_yaw = 0.0;
   auto path = expl_manager_->ed_->next_best_path_;
+  if (path.empty()) {
+    ROS_WARN("[Real] Planner returned an empty path");
+    return TrajPlannerResult::FAILED;
+  }
   selectLocalTarget(fd_->start_pt_.head(2), path, 4.0, goal_pos, goal_yaw);
 
   // Check if reached object
@@ -253,7 +259,7 @@ TrajPlannerResult ExplorationFSMReal::callTrajectoryPlanner()
     fd_->newest_traj_ = expl_manager_->gcopter_->local_trajectory_;
     return TrajPlannerResult::SUCCESS;
   }
-
+  ROS_WARN("[Real] GCopter failed to produce a trajectory");
   return TrajPlannerResult::FAILED;
 }
 
@@ -290,6 +296,11 @@ void ExplorationFSMReal::selectLocalTarget(const Eigen::Vector2d& current_pos,
     const std::vector<Eigen::Vector2d>& path, const double& local_distance,
     Eigen::Vector2d& target_pos, double& target_yaw)
 {
+  if (path.empty()) {
+    target_pos = current_pos;
+    target_yaw = fd_->odom_yaw_;
+    return;
+  }
   // First, try to find a collision-free target from the end of path
   for (int i = path.size() - 2; i >= 0; i--) {
     target_yaw = atan2(path.back()(1) - path[i](1), path.back()(0) - path[i](0));
@@ -311,6 +322,7 @@ void ExplorationFSMReal::selectLocalTarget(const Eigen::Vector2d& current_pos,
   }
 
   // Select local target within local_distance
+  start_path_id = std::min(start_path_id, static_cast<int>(path.size()) - 1);
   double len = (path[start_path_id] - current_pos).norm();
   for (int i = start_path_id + 1; i < (int)path.size(); i++) {
     len += (path[i] - path[i - 1]).norm();
@@ -387,7 +399,7 @@ void ExplorationFSMReal::visualize()
   // Draw objects
   static int last_obj_num = 0;
   for (int i = 0; i < (int)ed_ptr->objects_.size(); ++i) {
-    int label = ed_ptr->object_labels_[i];
+    int label = i < static_cast<int>(ed_ptr->object_labels_.size()) ? ed_ptr->object_labels_[i] : -1;
     visualization_->drawCubes(vec2dTo3d(ed_ptr->objects_[i]), fp_->vis_scale_,
         visualization_->getColor(double(label) / 5.0, 1.0), "object", i, 4);
   }
@@ -469,6 +481,10 @@ void ExplorationFSMReal::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
   fd_->odom_orient_.x() = msg->pose.pose.orientation.x;
   fd_->odom_orient_.y() = msg->pose.pose.orientation.y;
   fd_->odom_orient_.z() = msg->pose.pose.orientation.z;
+  if (fd_->odom_orient_.norm() < 1e-9)
+    fd_->odom_orient_.setIdentity();
+  else
+    fd_->odom_orient_.normalize();
 
   Eigen::Vector3d rot_x = fd_->odom_orient_.toRotationMatrix().block<3, 1>(0, 0);
   fd_->odom_yaw_ = atan2(rot_x(1), rot_x(0));
@@ -491,7 +507,7 @@ void ExplorationFSMReal::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
 
 void ExplorationFSMReal::confidenceThresholdCallback(const std_msgs::Float64ConstPtr& msg)
 {
-  if (fd_->have_confidence_)
+  if (!std::isfinite(msg->data) || msg->data < 0.0 || msg->data > 1.0)
     return;
   fd_->have_confidence_ = true;
   expl_manager_->sdf_map_->object_map2d_->setConfidenceThreshold(msg->data);
@@ -515,7 +531,10 @@ void ExplorationFSMReal::goalCallback(const geometry_msgs::PoseWithCovarianceSta
   goal_state << x, y, yaw, 0.0, 0.0;
   if ((current_state.head(2) - goal_state.head(2)).norm() > 0.2) {
     current_control << 0.0, 0.0, 0.0;
-    expl_manager_->planTrajectory(current_state, goal_state, current_control);
+    if (!expl_manager_->planTrajectory(current_state, goal_state, current_control)) {
+      ROS_WARN("[Real] Failed to plan the manually requested goal");
+      return;
+    }
     trajectory_manager::PolyTraj poly_msg;
     polyTraj2ROSMsg(expl_manager_->gcopter_->local_trajectory_, poly_msg);
     poly_traj_pub_.publish(poly_msg);

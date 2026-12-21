@@ -10,6 +10,8 @@
  */
 
 #include <plan_env/map_ros.h>
+#include <algorithm>
+#include <cmath>
 
 namespace apexnav_planner {
 
@@ -37,11 +39,32 @@ void MapROS::init()
   node_.param("map_ros/frame_id", frame_id_, string("world"));
   node_.param("map_ros/virtual_ground_height", virtual_ground_height_, -0.28);
 
+  if (skip_pixel_ <= 0) {
+    ROS_WARN("map_ros/skip_pixel must be positive, using 1");
+    skip_pixel_ = 1;
+  }
+  depth_filter_margin_ = std::max(0, depth_filter_margin_);
+  if (fx_ <= 0.0 || fy_ <= 0.0) {
+    ROS_WARN("Camera focal lengths must be positive, using 1.0 until calibrated");
+    fx_ = fy_ = 1.0;
+  }
+  if (k_depth_scaling_factor_ <= 0.0) {
+    ROS_WARN("map_ros/k_depth_scaling_factor must be positive, using 1");
+    k_depth_scaling_factor_ = 1.0;
+  }
+  if (depth_filter_maxdist_ <= depth_filter_mindist_) {
+    ROS_WARN("Invalid depth range, using [0.0, 5.0] m");
+    depth_filter_mindist_ = 0.0;
+    depth_filter_maxdist_ = 5.0;
+  }
+
   // Handle Habitat simulator vs real-world configuration
   bool is_real_world;
   node_.param("is_real_world", is_real_world, false);
 
   if (!is_real_world) {
+    // Match Habitat's pinhole camera model and Python object reprojection.
+    fy_ = fx_;
     // Override depth parameters with Habitat simulator settings
     double habitat_max_depth, habitat_min_depth;
     node_.param("/habitat/simulator/agents/main_agent/sim_sensors/depth_sensor/max_depth",
@@ -65,6 +88,8 @@ void MapROS::init()
   depth_cloud_->points.resize(640 * 480 / (skip_pixel_ * skip_pixel_));
   proj_points_cnt_ = 0;
   depth_image_.reset(new cv::Mat);
+  camera_pos_.setZero();
+  camera_q_.setIdentity();
 
   // Initialize state flags
   local_updated_ = false;
@@ -177,9 +202,25 @@ void MapROS::detectedObjectCloudCallback(const plan_env::MultipleMasksWithConfid
     auto confidence_score = msg->confidence_scores[i];
     auto label = msg->label_indices[i];
 
+    if (!std::isfinite(confidence_score) || confidence_score < 0.0 ||
+        confidence_score > 1.0 || label < 0 || label >= 5) {
+      ROS_WARN("Ignoring malformed detection %d (score=%f, label=%d)", i, confidence_score,
+          label);
+      continue;
+    }
+
     // Convert ROS message to PCL point cloud
     PointCloud3D::Ptr single_object_cloud(new PointCloud3D());
     pcl::fromROSMsg(cloud, *single_object_cloud);
+    single_object_cloud->points.erase(
+        std::remove_if(single_object_cloud->points.begin(), single_object_cloud->points.end(),
+            [](const Point3D& point) {
+              return !std::isfinite(point.x) || !std::isfinite(point.y) ||
+                  !std::isfinite(point.z);
+            }),
+        single_object_cloud->points.end());
+    if (single_object_cloud->points.empty())
+      continue;
     *all_object_cloud += *single_object_cloud;
 
     // Apply voxel grid downsampling to reduce computational load
@@ -303,12 +344,22 @@ void MapROS::depthPoseCallback(
     return;
 
   // Convert depth image format (Habitat publishes Float32, some sensors use 8UC1)
-  cv_bridge::CvImagePtr cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
-  if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1)
-    (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, k_depth_scaling_factor_);
-  if (img->encoding == sensor_msgs::image_encodings::TYPE_8UC1)
-    (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, 255.0);
-  cv_ptr->image.copyTo(*depth_image_);
+  try {
+    cv_bridge::CvImagePtr cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
+    if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1)
+      (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, k_depth_scaling_factor_);
+    if (img->encoding == sensor_msgs::image_encodings::TYPE_8UC1)
+      (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, 255.0);
+    if (cv_ptr->image.type() != CV_16UC1) {
+      ROS_WARN_THROTTLE(1.0, "Unsupported depth encoding: %s", img->encoding.c_str());
+      return;
+    }
+    cv_ptr->image.copyTo(*depth_image_);
+  }
+  catch (const cv_bridge::Exception& exc) {
+    ROS_ERROR_THROTTLE(1.0, "Depth conversion failed: %s", exc.what());
+    return;
+  }
 
   auto t1 = ros::Time::now();
 
@@ -343,18 +394,31 @@ void MapROS::processDepthImage()
 {
   proj_points_cnt_ = 0;
 
+  if (!depth_image_ || depth_image_->empty())
+    return;
+  if (depth_image_->type() != CV_16UC1) {
+    ROS_ERROR_THROTTLE(1.0, "Depth image must be CV_16UC1 after conversion");
+    return;
+  }
+
   uint16_t* row_ptr;
   int cols = depth_image_->cols;
   int rows = depth_image_->rows;
+  const int margin = std::min(depth_filter_margin_, std::min(rows, cols) / 2);
+  const std::size_t max_points =
+      static_cast<std::size_t>((rows + skip_pixel_ - 1) / skip_pixel_) *
+      static_cast<std::size_t>((cols + skip_pixel_ - 1) / skip_pixel_);
+  proj_points_.resize(max_points);
+  depth_cloud_->points.resize(max_points);
   double depth;
   Eigen::Matrix3d camera_r = camera_q_.toRotationMatrix();
   Eigen::Vector3d pt_cur, pt_world;
   const double inv_factor = 1.0 / k_depth_scaling_factor_;
 
   // Iterate through depth image pixels with margin and skipping for efficiency
-  for (int v = depth_filter_margin_; v < rows - depth_filter_margin_; v += skip_pixel_) {
-    row_ptr = depth_image_->ptr<uint16_t>(v) + depth_filter_margin_;
-    for (int u = depth_filter_margin_; u < cols - depth_filter_margin_; u += skip_pixel_) {
+  for (int v = margin; v < rows - margin; v += skip_pixel_) {
+    row_ptr = depth_image_->ptr<uint16_t>(v) + margin;
+    for (int u = margin; u < cols - margin; u += skip_pixel_) {
       // Convert pixel depth value to metric distance
       depth = (*row_ptr) * inv_factor * (depth_filter_maxdist_ - depth_filter_mindist_) +
               depth_filter_mindist_;
@@ -373,12 +437,18 @@ void MapROS::processDepthImage()
 
       // Transform to world coordinates
       pt_world = camera_r * pt_cur + camera_pos_;
+      if (proj_points_cnt_ >= depth_cloud_->points.size())
+        continue;
       auto& pt = depth_cloud_->points[proj_points_cnt_++];
       pt.x = pt_world[0];
       pt.y = pt_world[1];
       pt.z = pt_world[2];
     }
   }
+  depth_cloud_->points.resize(proj_points_cnt_);
+  depth_cloud_->width = proj_points_cnt_;
+  depth_cloud_->height = 1;
+  depth_cloud_->is_dense = true;
   publishPointCloud(depth_cloud_pub_, depth_cloud_);
 }
 
@@ -404,7 +474,10 @@ void MapROS::getObservationObjectsCloud(const std::vector<int>& filter_object_id
   vector<Vector3d> bmins, bmaxs;
   map_->object_map2d_->getObjectBoxes(bmins, bmaxs);
   vector<char> filter_object_flag(bmins.size(), 0);
-  for (auto filter_object_id : filter_object_ids) filter_object_flag[filter_object_id] = 1;
+  for (auto filter_object_id : filter_object_ids) {
+    if (filter_object_id >= 0 && filter_object_id < static_cast<int>(filter_object_flag.size()))
+      filter_object_flag[filter_object_id] = 1;
+  }
 
   // Use CropBox filter to extract points within object bounding boxes
   pcl::CropBox<Point3D> crop_box_filter;
@@ -535,8 +608,12 @@ bool MapROS::interpolateLineAtZ(
   if ((A.z() - target_z) * (B.z() - target_z) > 0)
     return false;  // target_z not within segment bounds
 
+  // A horizontal segment has no unique intersection with the target plane.
+  const double denominator = B.z() - A.z();
+  if (std::abs(denominator) < 1e-9)
+    return false;
   // Calculate interpolation parameter t (0 = point A, 1 = point B)
-  double t = (target_z - A.z()) / (B.z() - A.z());
+  double t = (target_z - A.z()) / denominator;
 
   // Linear interpolation for X and Y coordinates
   double x = A.x() + t * (B.x() - A.x());
@@ -560,7 +637,7 @@ bool MapROS::interpolateLineAtZ(
  */
 PointCloud3D::Ptr MapROS::dbscan(const PointCloud3D::Ptr& cloud, double eps, int minPts)
 {
-  if (cloud->empty()) {
+  if (!cloud || cloud->empty() || !std::isfinite(eps) || eps <= 0.0 || minPts < 1) {
     ROS_ERROR("[DBSCAN] Input cloud is empty!");
     return nullptr;
   }

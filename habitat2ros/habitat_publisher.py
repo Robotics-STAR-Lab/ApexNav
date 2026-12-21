@@ -1,38 +1,49 @@
 import rospy
 from sensor_msgs.msg import Image
 from nav_msgs.msg import Odometry
-from cv_bridge import CvBridge
 from geometry_msgs.msg import Pose, Quaternion, Point, PoseStamped
 from tf.transformations import quaternion_from_euler
 from habitat.core.simulator import Observations
 import numpy as np
-from copy import deepcopy
 
 
 class ROSPublisher:
-    def __init__(self):
+    def __init__(self, sensor_height=0.88):
+        self.sensor_height = float(sensor_height)
         # Create ROS publishers
         self.depth_pub = rospy.Publisher("/habitat/camera_depth", Image, queue_size=10)
         self.rgb_pub = rospy.Publisher("/habitat/camera_rgb", Image, queue_size=10)
         self.odom_pub = rospy.Publisher("/habitat/odom", Odometry, queue_size=10)
         self.pose_pub = rospy.Publisher("/habitat/sensor_pose", Odometry, queue_size=10)
-        # Create cv_bridge object
-        self.bridge = CvBridge()
+
+    @staticmethod
+    def _image(ros_time, image, encoding):
+        # Habitat already supplies contiguous RGB8 and normalized float depth.
+        # Packing these directly avoids importing the ROS/Python-specific cv_bridge ABI.
+        dtype = "<f4" if encoding == "32FC1" else np.uint8
+        values = np.ascontiguousarray(image, dtype=dtype)
+        if encoding == "32FC1" and values.ndim == 3 and values.shape[-1] == 1:
+            values = values[:, :, 0]
+        if (encoding == "32FC1" and values.ndim != 2) or (
+            encoding == "rgb8" and (values.ndim != 3 or values.shape[2] != 3)
+        ):
+            raise ValueError(f"Unexpected {encoding} image shape {values.shape}")
+        height, width = values.shape[:2]
+        msg = Image(height=height, width=width, encoding=encoding, step=values.strides[0],
+                    data=values.tobytes(), is_bigendian=False)
+        msg.header.stamp = ros_time
+        msg.header.frame_id = "camera_optical"
+        return msg
 
     def publish_depth(self, ros_time, depth_image):
-        depth_msg = self.bridge.cv2_to_imgmsg(depth_image, encoding="passthrough")
-        depth_msg.header.stamp = ros_time
-        depth_msg.header.frame_id = "world"
-        self.depth_pub.publish(depth_msg)
+        self.depth_pub.publish(self._image(ros_time, depth_image, "32FC1"))
 
     def publish_rgb(self, ros_time, rgb_image):
-        rgb_msg = self.bridge.cv2_to_imgmsg(rgb_image, encoding="rgb8")
-        rgb_msg.header.stamp = ros_time
-        rgb_msg.header.frame_id = "world"
-        self.rgb_pub.publish(rgb_msg)
+        if self.rgb_pub.get_num_connections():
+            self.rgb_pub.publish(self._image(ros_time, rgb_image, "rgb8"))
 
     def publish_robot_odom(self, ros_time, gps, compass):
-        copy_compass = deepcopy(compass)
+        copy_compass = float(np.asarray(compass).item())
         odom = Odometry()
         odom.header.stamp = ros_time
         odom.header.frame_id = "world"
@@ -44,14 +55,14 @@ class ROSPublisher:
         self.odom_pub.publish(odom)
 
     def publish_camera_odom(self, ros_time, gps, compass, pitch):
-        copy_compass = deepcopy(compass)
-        copy_pitch = deepcopy(pitch)
+        copy_compass = float(np.asarray(compass).item())
+        copy_pitch = float(np.asarray(pitch).item())
         sensor_pose = Odometry()
         sensor_pose.header.stamp = ros_time
         sensor_pose.header.frame_id = "world"
-        sensor_pose.child_frame_id = "base_link"
+        sensor_pose.child_frame_id = "camera_optical"
         sensor_pose.pose.pose = Pose(
-            position=Point(-gps[2], -gps[0], gps[1] + 0.88),
+            position=Point(-gps[2], -gps[0], gps[1] + self.sensor_height),
             orientation=Quaternion(
                 *quaternion_from_euler(
                     copy_pitch + np.pi / 2.0, np.pi, copy_compass + np.pi / 2.0

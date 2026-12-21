@@ -2,6 +2,7 @@
 #define _MAP_ROS_H
 
 // ROS core and message handling
+#include <cstddef>
 #include <ros/ros.h>
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -140,7 +141,7 @@ private:
   Eigen::Quaterniond camera_q_;               ///< Current camera orientation quaternion
   unique_ptr<cv::Mat> depth_image_;           ///< Current depth image data
   vector<Eigen::Vector3d> proj_points_;       ///< Projected 3D points from depth image
-  int proj_points_cnt_;                       ///< Count of valid projected points
+  std::size_t proj_points_cnt_;                ///< Count of valid projected points
   PointCloud3D::Ptr depth_cloud_;             ///< Raw 3D point cloud from depth sensor
   PointCloud2D::Ptr filtered_depth_cloud2d_;  ///< Filtered 2D point cloud for occupancy mapping
 

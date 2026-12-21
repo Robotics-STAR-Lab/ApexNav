@@ -1,4 +1,6 @@
 #include <path_searching/kino_astar.h>
+#include <stdexcept>
+#include <algorithm>
 
 #define uint unsigned int
 
@@ -14,13 +16,15 @@ void KinoAstar::init()
   nh_.param<double>(ros::this_node::getName() + "/oneshot_range", oneshot_range_, 5);
   nh_.param<double>(ros::this_node::getName() + "/sampletime", sampletime_, 0.1);
 
-  inv_yaw_resolution_ = 3.15;
+  nh_.param<double>(node_name + "/yaw_resolution", yaw_resolution_, M_PI / 10.0);
+  if (!std::isfinite(yaw_resolution_) || yaw_resolution_ < 1e-6 || yaw_resolution_ > 2 * M_PI)
+    throw std::invalid_argument("Invalid heading resolution");
   inv_yaw_resolution_ = 1.0 / yaw_resolution_;
   grid_interval_ = map_->getResolution();
   allocate_num_ = 1000000;
 
-  path_node_pool_.resize(allocate_num_);
-  for (int i = 0; i < allocate_num_; i++) path_node_pool_[i] = new PathNode;
+  path_node_pool_.clear();
+  path_node_pool_.emplace_back();
 
   use_node_num_ = 0;
   iter_num_ = 0;
@@ -36,6 +40,12 @@ void KinoAstar::init()
   nh_.param<double>(ros::this_node::getName() + "/non_siguav", non_siguav_, 0.01);
   nh_.param<double>(ros::this_node::getName() + "/collision_interval", collision_interval_, 0.1);
   nh_.param<double>(ros::this_node::getName() + "/wheel_base", wheel_base_, 0.8);
+  for (const double v : {step_arc_, checkl_, max_search_time_, sampletime_, max_vel_,
+           max_acc_, max_cur_, collision_interval_, wheel_base_, grid_interval_})
+    if (!std::isfinite(v) || v <= 0.0)
+      throw std::invalid_argument("Invalid kinodynamic search step or motion limit");
+  if (check_num_ < 1)
+    throw std::invalid_argument("Invalid number of collision samples");
   max_steer_ = std::atan(wheel_base_ * max_cur_);
   nh_.param<double>(ros::this_node::getName() + "/length", length_, 1);
   nh_.param<double>(ros::this_node::getName() + "/width", width_, 1);
@@ -63,12 +73,7 @@ void KinoAstar::reset()
   std::priority_queue<PathNodePtr, std::vector<PathNodePtr>, NodeComparator> empty_queue;
   open_set_.swap(empty_queue);
 
-  for (int i = 0; i < use_node_num_; i++) {
-    PathNodePtr node = path_node_pool_[i];
-    node->parent = NULL;
-    node->node_state = NOT_EXPAND;
-  }
-
+  totalTrajTime = 0.0;
   use_node_num_ = 0;
   iter_num_ = 0;
   is_shot_succ_ = false;
@@ -111,7 +116,7 @@ int KinoAstar::search(
   end_state_ = end_state;
 
   // Initialize path_node_pool_ with the start node
-  PathNodePtr cur_node = path_node_pool_[0];
+  PathNodePtr cur_node = &path_node_pool_[0];
   cur_node->parent = NULL;
   cur_node->state = start_state.head(4);
   cur_node->index = start_idx;
@@ -133,6 +138,9 @@ int KinoAstar::search(
 
   while (!open_set_.empty()) {
     cur_node = open_set_.top();
+    open_set_.pop();
+    if (expanded_nodes_.find(cur_node->index, cur_node->yaw_idx, 0) != cur_node)
+      continue;
 
     if ((cur_node->state.head(2) - end_state_.head(2)).norm() < oneshot_range_ && initsearch)
       isShotSuccess(cur_node->state, end_state_.head(4));
@@ -156,6 +164,7 @@ int KinoAstar::search(
       start_state[4] = terminate_node->singul;
       init_ctrl = terminate_node->input;
       if (terminate_node->parent == NULL) {
+        has_path_ = false;
         std::cout << "[34mKino Astar]: terminate_node->parent == NULL" << std::endl;
         printf("\033[Kino Astar]: NO_PATH \n\033[0m");
         return NO_PATH;
@@ -167,7 +176,6 @@ int KinoAstar::search(
     }
 
     /* ---------- pop node and add to close set ---------- */
-    open_set_.pop();
     cur_node->node_state = IN_CLOSE_SET;
     iter_num_ += 1;
     // Obtain control inputs by sampling
@@ -260,9 +268,14 @@ int KinoAstar::search(
       tmp_g_score += cur_node->g_score;
       tmp_f_score = tmp_g_score + lambda_heu_ * getHeu(pro_state, end_state);
 
-      // New node not expanded before: add it
-      if (pro_node == NULL) {
-        pro_node = path_node_pool_[use_node_num_];
+      // Never change a queued priority in place. The hash table identifies
+      // the latest entry for each pose when an older one reaches the top.
+      if (pro_node == nullptr || tmp_g_score < pro_node->g_score) {
+        if (use_node_num_ >= allocate_num_)
+          return NO_PATH;
+        if (static_cast<std::size_t>(use_node_num_) == path_node_pool_.size())
+          path_node_pool_.emplace_back();
+        pro_node = &path_node_pool_[use_node_num_];
         pro_node->index = pro_id;
         pro_node->state = pro_state;
         pro_node->yaw_idx = pro_yaw_id;
@@ -276,25 +289,6 @@ int KinoAstar::search(
 
         expanded_nodes_.insert(pro_id, pro_yaw_id, 0, pro_node);
         use_node_num_ += 1;
-        if (use_node_num_ == allocate_num_) {
-          std::cout << "run out of memory." << std::endl;
-          return NO_PATH;
-        }
-      }
-      else if (pro_node->node_state == IN_OPEN_SET) {
-        if (tmp_g_score < pro_node->g_score) {
-          pro_node->index = pro_id;
-          pro_node->state = pro_state;
-          pro_node->yaw_idx = pro_yaw_id;
-          pro_node->f_score = tmp_f_score;
-          pro_node->g_score = tmp_g_score;
-          pro_node->input = input;
-          pro_node->parent = cur_node;
-          pro_node->singul = singul;
-        }
-      }
-      else {
-        std::cout << "error type in searching: " << pro_node->node_state << std::endl;
       }
     }
   }
@@ -304,11 +298,18 @@ int KinoAstar::search(
 
 void KinoAstar::getKinoNode()
 {
-  if (!has_path_)
+  if (!has_path_ || path_nodes_.empty()) {
+    has_path_ = false;
     return;
-  ros::Time current = ros::Time::now();
+  }
   getSampleTraj();
+  if (sample_traj_.size() < 2) {
+    has_path_ = false;
+    return;
+  }
   getTrajsWithTime();
+  has_path_ = !flat_trajs_.empty() && flat_trajs_.size() == shot_timeList.size() &&
+              std::isfinite(totalTrajTime) && totalTrajTime > 0.0;
 }
 
 // Obtain sample_traj_
@@ -369,15 +370,7 @@ void KinoAstar::getSampleTraj()
     roughSampleList.emplace_back(end_state_[0], end_state_[1], end_state_[2], end_state_[3]);
   }
 
-  // Truncate the initial trajectory to limit its length
-  double tmp_len = 0;  // cumulative distance from the start to the current point
-  uint truncate_idx = 0;
-  for (truncate_idx = 0; truncate_idx < roughSampleList.size() - 1; truncate_idx++) {
-    tmp_len += evaluateDistance(
-        roughSampleList[truncate_idx].head(2), roughSampleList[truncate_idx + 1].head(2));
-  }
-  roughSampleList.assign(roughSampleList.begin(), roughSampleList.begin() + truncate_idx + 1);
-  sample_traj_ = roughSampleList;
+  sample_traj_ = std::move(roughSampleList);
 }
 
 // Obtain flat_trajs_
@@ -424,7 +417,7 @@ void KinoAstar::getTrajsWithTime()
       shot_SList.push_back(last_singul);
       // store total distance before the turn
       shot_lengthList.push_back(tmp_length);
-      if (tmp_length == inf)
+      if (!std::isfinite(tmp_length) || tmp_length <= 0.0)
         return;
       // store time before the turn
       shot_timeList.push_back(evaluateDuration(tmp_length, non_siguav_, non_siguav_));
@@ -450,6 +443,9 @@ void KinoAstar::getTrajsWithTime()
   }
 
   for (uint i = 0; i < shot_lengthList.size(); i++) {
+    if (!std::isfinite(shot_timeList[i]) || shot_timeList[i] <= 0.0 ||
+        !std::isfinite(shot_lengthList[i]) || shot_lengthList[i] <= 0.0)
+      return;
     double initv = non_siguav_, finv = non_siguav_;
     Eigen::Vector3d init_ctrl_input, final_ctrl_input;
     init_ctrl_input << 0, 0, 0;
@@ -473,15 +469,9 @@ void KinoAstar::getTrajsWithTime()
     double samplet;
     double tmparc = 0;
     int index = 0;
-    // // push the start point (commented out)
-    // traj_pts.emplace_back(start_state_[0],start_state_[1],0);
-    // thetas.push_back(start_state_[2]);
-    // if this segment is too short, ensure at least two samples
-    if (shot_timeList[i] <= sampletime_) {
-      sampletime_ = shot_timeList[i] / 2.0;
-    }
-    // sample the trajectory uniformly by sample time
-    for (samplet = sampletime_; samplet < shot_timeList[i]; samplet += sampletime_) {
+    // A short segment must not change the sampling rate of future searches.
+    const double interval = shot_timeList[i] <= sampletime_ ? shot_timeList[i] * 0.5 : sampletime_;
+    for (samplet = interval; samplet < shot_timeList[i]; samplet += interval) {
       // sample at the current sample time
       double arc = evaluateLength(samplet, locallength, shot_timeList[i], initv, finv);
       // find the two points surrounding this arc distance and interpolate
@@ -490,24 +480,16 @@ void KinoAstar::getTrajsWithTime()
         tmparc += evaluateDistance(localTraj[k].head(2), localTraj[k + 1].head(2));
         if (tmparc >= arc) {
           index = k;
-          double l1 = tmparc - arc;
-          double l = evaluateDistance(localTraj[k].head(2), localTraj[k + 1].head(2));
-          double l2 = l - l1;
-          double px = (l1 / l * localTraj[k] + l2 / l * localTraj[k + 1])[0];
-          double py = (l1 / l * localTraj[k] + l2 / l * localTraj[k + 1])[1];
-          double yaw = (l1 / l * localTraj[k] + l2 / l * localTraj[k + 1])[2];
-          bool occ = isCollisionPosYaw(Eigen::Vector2d(px, py), yaw);
-          if (occ)
-            ROS_ERROR("isCollisionPosYaw occ!!!!!!!!  position: %f %f", px, py);
-
-          if (fabs(localTraj[k + 1][2] - localTraj[k][2]) >= M_PI) {
-            if (localTraj[k + 1][2] <= 0)
-              yaw = l1 / l * localTraj[k][2] + l2 / l * (localTraj[k + 1][2] + 2 * M_PI);
-            else if (localTraj[k][2] <= 0)
-              yaw = l1 / l * (localTraj[k][2] + 2 * M_PI) + l2 / l * localTraj[k + 1][2];
-          }
-
-          traj_pts.emplace_back(px, py, sampletime_, 0.0);
+          const double length = evaluateDistance(localTraj[k].head(2), localTraj[k + 1].head(2));
+          if (length <= 1e-10)
+            continue;
+          const double weight = std::min(1.0, std::max(1.0 - (tmparc - arc) / length, 0.0));
+          const Eigen::Vector4d pos = (1.0 - weight) * localTraj[k] + weight * localTraj[k + 1];
+          const double yaw = normalizeAngle(localTraj[k][2] +
+              weight * normalizeAngle(localTraj[k + 1][2] - localTraj[k][2]));
+          if (isCollisionPosYaw(pos.head(2), yaw))
+            return;
+          traj_pts.emplace_back(pos.x(), pos.y(), interval, pos[3]);
           thetas.push_back(yaw);
           tmparc -= evaluateDistance(localTraj[k].head(2), localTraj[k + 1].head(2));
           break;
@@ -515,7 +497,7 @@ void KinoAstar::getTrajsWithTime()
       }
     }
     traj_pts.emplace_back(localTraj.back()[0], localTraj.back()[1],
-        shot_timeList[i] - (samplet - sampletime_), localTraj.back()[3]);
+        shot_timeList[i] - (samplet - interval), localTraj.back()[3]);
     thetas.push_back(localTraj.back()[2]);
 
     Eigen::MatrixXd startS;
@@ -881,26 +863,16 @@ void KinoAstar::getFlatState(const double& x, const double& y, const double& ang
 // output x y yaw theta
 Eigen::Vector4d KinoAstar::evaluatePos(const double& input_t)
 {
-  // ensure t > 0 and < totalTrajTime
-  double t = input_t;
-  if (t < 0 || t > totalTrajTime) {
-    ROS_ERROR("In evaluatePos, t<0 || t>totalTrajTime");
-    t = std::min<double>(std::max<double>(0, t), totalTrajTime);
-  }
-  double start_vel = fabs(start_state_[4]);
-  double end_vel = fabs(end_state_[4]);
-  int index = -1;
-  double tmpT = 0;
-  double CutTime;
-  // locate the local traj: find the segment containing current time
-  for (uint i = 0; i < shot_timeList.size(); i++) {
-    tmpT += shot_timeList[i];
-    if (tmpT >= t) {
-      index = i;
-      CutTime = t - tmpT + shot_timeList[i];
-      break;
-    }
-  }
+  if (!has_path_ || !std::isfinite(input_t) || shot_timeList.empty() ||
+      shot_timeList.size() != shot_lengthList.size() || shotindex.size() != shot_timeList.size() + 1)
+    throw std::logic_error("Cannot sample an incomplete trajectory");
+  double CutTime = std::min(totalTrajTime, std::max(input_t, 0.0));
+  const double start_vel = std::abs(start_state_[4]);
+  const double end_vel = std::abs(end_state_[4]);
+  std::size_t index = 0;
+  while (index + 1 < shot_timeList.size() && CutTime > shot_timeList[index])
+    CutTime -= shot_timeList[index++];
+  CutTime = std::min(CutTime, shot_timeList[index]);
   // find the start and end velocities for the segment
   double initv = non_siguav_, finv = non_siguav_;
   if (index == 0) {
@@ -914,62 +886,28 @@ Eigen::Vector4d KinoAstar::evaluatePos(const double& input_t)
   // find two turning points from the turning-point array to select two points
   int front = shotindex[index];
   int back = shotindex[index + 1];
-  // select the trajectory segment that contains t; initial and final velocities at endpoints
-  std::vector<Eigen::Vector4d> localTraj;
-  localTraj.assign(sample_traj_.begin() + front, sample_traj_.begin() + back + 1);
-  // find the nearest point — compute path length at this time, find nearest point and interpolate
-  // to get current state
-  double arclength = evaluateLength(CutTime, locallength, localtime, initv, finv);
-  double tmparc = 0;
-  for (uint i = 0; i < localTraj.size() - 1; i++) {
-    tmparc += evaluateDistance(localTraj[i].head(2), localTraj[i + 1].head(2));
-    if (tmparc >= arclength) {
-      double l1 = tmparc - arclength;
-      double l = evaluateDistance(localTraj[i].head(2), localTraj[i + 1].head(2));
-      double l2 = l - l1;  // l2
-      // directly interpolate to obtain the state; yaw angle needs special handling
-      Eigen::Vector4d state = l1 / l * localTraj[i] + l2 / l * localTraj[i + 1];
-      if (fabs(localTraj[i + 1][2] - localTraj[i][2]) >= M_PI) {
-        double normalize_yaw;
-        if (localTraj[i + 1][2] <= 0) {
-          normalize_yaw = l1 / l * localTraj[i][2] + l2 / l * (localTraj[i + 1][2] + 2 * M_PI);
-        }
-        else if (localTraj[i][2] <= 0) {
-          normalize_yaw = l1 / l * (localTraj[i][2] + 2 * M_PI) + l2 / l * localTraj[i + 1][2];
-        }
-        state[2] = normalize_yaw;
-      }
-      ////  special handling for joint angles
-      // std::cout<<"---------------------------------------------------"<<index<<"-----------------------------"<<std::endl;
-      FlatTrajData kino_traj = flat_trajs_.at(index);
-      std::vector<Eigen::Vector4d> pts = kino_traj.traj_pts;
-      double sumt = 0.0;
-      int ptssize = pts.size();
-      // std::cout<<"---------------------------------------------------"<<ptssize<<"-----------------------------"<<std::endl;
-      // std::cout<<"---------------------------------------------------"<<CutTime<<"-----------------------------"<<std::endl;
-      for (int j = 0; j < ptssize; j++) {
-        sumt += pts[j][2];
-        if (sumt > CutTime) {
-          if (j == ptssize - 1) {
-            state[3] = pts[j][3];
-            // std::cout<<"---------------------------------j==ptssize-1"<<std::endl;
-          }
-          else {
-            state[3] = (sumt - CutTime) / pts[j][2] * pts[j + 1][3] +
-                       (1 - (sumt - CutTime) / pts[j][2]) * pts[j][3];
-          }
-          break;
-        }
-      }
+  const double arclength = evaluateLength(CutTime, locallength, localtime, initv, finv);
+  double distance = 0.0;
+  for (int i = front; i < back; ++i) {
+    const auto& a = sample_traj_[i];
+    const auto& b = sample_traj_[i + 1];
+    const double length = evaluateDistance(a.head(2), b.head(2));
+    if (length <= 1e-10)
+      continue;
+    if (distance + length >= arclength) {
+      const double weight = std::min(1.0, std::max((arclength - distance) / length, 0.0));
+      Eigen::Vector4d state = (1.0 - weight) * a + weight * b;
+      state[2] = normalizeAngle(a[2] + weight * normalizeAngle(b[2] - a[2]));
       return state;
     }
+    distance += length;
   }
-  return localTraj.back();
+  return sample_traj_[back];
 }
 
-void KinoAstar::kinoastarFlatPathPub(const std::vector<FlatTrajData> flat_trajs)
+void KinoAstar::kinoastarFlatPathPub(const std::vector<FlatTrajData>& flat_trajs)
 {
-  if (!has_path_)
+  if (!has_path_ || flat_trajs.empty() || flat_trajs[0].traj_pts.empty())
     return;
   nav_msgs::Path path;
   path.header.frame_id = "world";

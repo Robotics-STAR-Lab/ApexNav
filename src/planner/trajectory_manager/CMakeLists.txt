@@ -61,3 +61,7 @@ target_link_libraries(traj_server
 add_library(trajectory_manager
   src/optimizer.cpp
 )
+
+# Generate custom ROS interfaces before any consumer compiles their headers.
+add_dependencies(traj_server ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+add_dependencies(trajectory_manager ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})

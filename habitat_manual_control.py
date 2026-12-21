@@ -22,8 +22,6 @@ Author: Zager-Zhang
 
 # Standard library imports
 import argparse
-import gzip
-import json
 import os
 import signal
 from copy import deepcopy
@@ -42,6 +40,8 @@ from habitat.config.default import patch_config
 from habitat.config.default_structured_configs import (
     CollisionsMeasurementConfig,
     FogOfWarConfig,
+    HabitatConfigPlugin,
+    register_hydra_plugin,
     TopDownMapMeasurementConfig,
 )
 from habitat.sims.habitat_simulator.actions import HabitatSimActions
@@ -54,15 +54,13 @@ from plan_env.msg import MultipleMasksWithConfidence
 
 # Local project imports
 from habitat2ros import habitat_publisher
+from basic_utils.dataset_labels import load_category_aliases, normalize_category
 from vlm.utils.get_object_utils import get_object
 from vlm.utils.get_itm_message import get_itm_message_cosine
 from llm.answer_reader.answer_reader import read_answer
 from basic_utils.object_point_cloud_utils.object_point_cloud import (
     get_object_point_cloud,
 )
-from vlm.Labels import MP3D_ID_TO_NAME
-
-
 FORWARD_KEY = "w"
 LEFT_KEY = "a"
 RIGHT_KEY = "d"
@@ -127,15 +125,9 @@ def main(cfg: DictConfig) -> None:
     global msg_observations, fusion_threshold
     global ros_pub, confidence_threshold_pub
 
-    with gzip.open(
-        "data/datasets/objectnav/mp3d/v1/val/val.json.gz", "rt", encoding="utf-8"
-    ) as f:
-        val_data = json.load(f)
-    category_to_coco = val_data.get("category_to_mp3d_category_id", {})
-    id_to_name = {
-        category_to_coco[cat]: MP3D_ID_TO_NAME[idx]
-        for idx, cat in enumerate(category_to_coco)
-    }
+    category_aliases = load_category_aliases(
+        "data/datasets/objectnav/mp3d/v1/val/val.json.gz"
+    )
 
     score_list = []
     object_masks_list = []
@@ -181,9 +173,9 @@ def main(cfg: DictConfig) -> None:
     print("Environment creation successful")
 
     # Skip episodes to reach the desired starting index
-    while env_count:
-        env.current_episode = next(env.episode_iterator)
-        env_count -= 1
+    if not 0 <= env_count < len(env.episodes):
+        raise ValueError("Requested episode is outside the dataset")
+    env.current_episode = env.episodes[env_count]
     observations = env.reset()
     observations["rgb"] = transform_rgb_bgr(observations["rgb"])
 
@@ -212,9 +204,7 @@ def main(cfg: DictConfig) -> None:
 
     label = env.current_episode.object_category
 
-    if label in category_to_coco:
-        coco_id = category_to_coco[label]
-        label = id_to_name.get(coco_id, label)
+    label = normalize_category(label, category_aliases)
 
     llm_answer, room, fusion_threshold = read_answer(
         llm_answer_path, llm_response_path, label, llm_client
@@ -278,7 +268,7 @@ def main(cfg: DictConfig) -> None:
 
         # Generate and publish object point clouds
         obj_point_cloud_list = get_object_point_cloud(
-            cfg, observations, object_masks_list
+            cfg, {**observations, "camera_pitch": camera_pitch}, object_masks_list
         )
 
         cld_with_score_msg.point_clouds = obj_point_cloud_list
@@ -299,6 +289,7 @@ if __name__ == "__main__":
     try:
         dataset, overrides = _parse_dataset_arg()
         cfg_name = f"habitat_eval_{dataset}"
+        register_hydra_plugin(HabitatConfigPlugin)
         with initialize(version_base=None, config_path="config"):
             cfg = compose(config_name=cfg_name, overrides=overrides)
         main(cfg)

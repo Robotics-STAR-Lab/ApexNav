@@ -39,3 +39,6 @@ add_library(vis_utils
 target_link_libraries(vis_utils
     ${catkin_LIBRARIES}
 )
+
+# Generate custom ROS interfaces before any consumer compiles their headers.
+add_dependencies(vis_utils ${catkin_EXPORTED_TARGETS})

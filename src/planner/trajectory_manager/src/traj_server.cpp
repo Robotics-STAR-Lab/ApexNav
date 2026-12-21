@@ -7,6 +7,8 @@
 #include <visualization_msgs/Marker.h>
 #include <std_msgs/Empty.h>
 #include <std_msgs/Float32.h>
+#include <cmath>
+#include <algorithm>
 #include "controller/mpc.h"
 
 using namespace std;
@@ -43,8 +45,9 @@ public:
 
     nh.param("mpc/predict_steps", mpc_N_, -1);
     nh.param("mpc/dt", mpc_dt_, -1.0);
-    if (mpc_N_ <= 0 || mpc_dt_ <= 0.0) {
+    if (mpc_N_ < 3 || mpc_N_ > 500 || !std::isfinite(mpc_dt_) || mpc_dt_ <= 0.0) {
       ROS_ERROR("[traj_server] Wrong MPC parameters!");
+      ros::shutdown();
       return;
     }
     mpc_controller_.reset(new MPC);
@@ -114,8 +117,27 @@ public:
       return;
     }
 
-    if (msg->duration.size() * (msg->order + 1) != msg->coef_x.size()) {
+    const std::size_t expected_coefficients = msg->duration.size() * (msg->order + 1);
+    if (msg->duration.empty() || expected_coefficients != msg->coef_x.size() ||
+        expected_coefficients != msg->coef_y.size() || expected_coefficients != msg->coef_z.size()) {
       ROS_ERROR("[traj_server] WRONG trajectory parameters, ");
+      return;
+    }
+
+    for (double duration : msg->duration) {
+      if (!std::isfinite(duration) || duration <= 0.0) {
+        ROS_ERROR("[traj_server] Trajectory durations must be finite and positive");
+        return;
+      }
+    }
+    const auto finite_coefficients = [](const auto& values) {
+      return std::all_of(values.begin(), values.end(), [](double value) {
+        return std::isfinite(value);
+      });
+    };
+    if (!finite_coefficients(msg->coef_x) || !finite_coefficients(msg->coef_y) ||
+        !finite_coefficients(msg->coef_z)) {
+      ROS_ERROR("[traj_server] Trajectory coefficients must be finite");
       return;
     }
 
@@ -175,9 +197,12 @@ public:
   void stopCallback(const std_msgs::EmptyConstPtr& msg)
   {
     // Immediate emergency stop
+    if (!receive_traj_)
+      return;
     ros::Time time_now = ros::Time::now();
     double t_stop = (time_now - start_time_).toSec();
-    traj_duration_ = min(t_stop, traj_duration_);
+    traj_duration_ = max(0.0, min(t_stop, traj_duration_));
+    vel_cmd_pub_.publish(geometry_msgs::Twist());
   }
 
   void targetAngleCallback(const std_msgs::Float32ConstPtr& msg)
@@ -205,6 +230,11 @@ public:
     }
 
     if (!receive_traj_) {
+      return;
+    }
+
+    if (!have_odom_) {
+      vel_cmd_pub_.publish(geometry_msgs::Twist());
       return;
     }
 

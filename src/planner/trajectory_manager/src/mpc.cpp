@@ -1,4 +1,6 @@
 #include "controller/mpc.h"
+#include <algorithm>
+#include <cmath>
 
 using namespace std;
 
@@ -17,6 +19,21 @@ void MPC::init(ros::NodeHandle& nh)
   nh.param<std::vector<double>>("mpc/matrix_q", Q, std::vector<double>());
   nh.param<std::vector<double>>("mpc/matrix_r", R, std::vector<double>());
   nh.param<std::vector<double>>("mpc/matrix_rd", Rd, std::vector<double>());
+
+  if (T < 3 || T > 500 || !std::isfinite(dt) || dt <= 0.0 || delay_num < 0 ||
+      delay_num >= T - 1 ||
+      max_iter <= 0 || Q.size() < 4 || R.size() < 2 || Rd.size() < 2) {
+    ROS_ERROR("[MPC] Invalid MPC configuration");
+    T = std::max(3, std::min(T, 500));
+    delay_num = std::max(0, std::min(delay_num, T - 2));
+    dt = dt > 0.0 ? dt : 0.02;
+    max_iter = std::max(1, max_iter);
+    if (Q.size() < 4) Q = {1.0, 1.0, 0.1, 0.1};
+    if (R.size() < 2) R = {0.1, 0.1};
+    if (Rd.size() < 2) Rd = {0.1, 0.1};
+  }
+  if (!std::isfinite(max_speed) || max_speed <= 0.0) max_speed = 0.6;
+  if (!std::isfinite(max_omega) || max_omega <= 0.0) max_omega = 1.2;
 
   has_odom = false;
   receive_traj_ = false;
@@ -42,6 +59,8 @@ void MPC::setOdom(const Eigen::Vector4d& car_state)
 
 Eigen::Vector2d MPC::calCmd(const std::vector<Eigen::Vector3d>& _xref)
 {
+  if (!has_odom || static_cast<int>(_xref.size()) < T || T < 3 || delay_num >= T - 1)
+    return Eigen::Vector2d::Zero();
   std_msgs::Float64 err;
   err.data = Eigen::Vector2d(now_state.x - _xref[0](0), now_state.y - _xref[0](1)).norm();
   err_pub.publish(err);
@@ -77,18 +96,8 @@ void MPC::getLinearModel(const MPCState& s)
 
 void MPC::stateTrans(MPCState& s, double v, double yaw_dot)
 {
-  if (yaw_dot >= max_omega) {
-    yaw_dot = max_omega;
-  }
-  else if (yaw_dot <= -max_omega) {
-    yaw_dot = -max_omega;
-  }
-  if (s.v >= max_speed) {
-    s.v = max_speed;
-  }
-  else if (s.v <= min_speed) {
-    s.v = min_speed;
-  }
+  yaw_dot = std::max(-max_omega, std::min(max_omega, yaw_dot));
+  v = std::max(min_speed, std::min(max_speed, v));
 
   s.x = s.x + v * cos(s.yaw) * dt;
   s.y = s.y + v * sin(s.yaw) * dt;

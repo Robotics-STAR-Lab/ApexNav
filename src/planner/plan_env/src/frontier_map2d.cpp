@@ -11,6 +11,8 @@
  * @author Zager-Zhang
  */
 #include <plan_env/frontier_map2d.h>
+#include <cmath>
+#include <algorithm>
 #include <unordered_map>
 
 namespace apexnav_planner {
@@ -33,6 +35,10 @@ FrontierMap2D::FrontierMap2D(const SDFMap2D::Ptr& sdf_map, ros::NodeHandle& nh)
   // Initialize ray-casting system for visibility analysis
   raycaster_.reset(new RayCaster2D);
   resolution_ = sdf_map_->getResolution();
+  cluster_min_ = std::max(1, cluster_min_);
+  cluster_size_xy_ = std::max(resolution_, cluster_size_xy_);
+  min_view_finish_fraction_ = std::max(0.0, std::min(1.0, min_view_finish_fraction_));
+  min_contain_unknown_ = std::max(1, min_contain_unknown_);
   Eigen::Vector2d origin, size;
   sdf_map_->getRegion(origin, size);
   raycaster_->setParams(resolution_, origin);
@@ -56,7 +62,8 @@ void FrontierMap2D::searchFrontiers()
     // Reset frontier flags for all cells in the frontier cluster
     for (auto cell : iter->cells_) {
       sdf_map_->posToIndex(cell, idx);
-      frontier_flag_[toAdr(idx)] = NONE;
+      if (sdf_map_->isInMap(idx))
+        frontier_flag_[toAdr(idx)] = NONE;
     }
     // Remove frontier from container and return updated iterator
     iter = frontiers.erase(iter);
@@ -96,6 +103,8 @@ void FrontierMap2D::searchFrontiers()
   Eigen::Vector2i min_id, max_id;
   sdf_map_->posToIndex(search_min, min_id);
   sdf_map_->posToIndex(search_max, max_id);
+  sdf_map_->boundIndex(min_id);
+  sdf_map_->boundIndex(max_id);
 
   // Systematic grid scanning for frontier seed identification
   for (int x = min_id(0); x <= max_id(0); ++x)
@@ -127,6 +136,9 @@ void FrontierMap2D::expandFrontier(const Eigen::Vector2i& first)
   vector<Eigen::Vector2d> expanded;
   Vector2d pos;
 
+  if (!sdf_map_->isInMap(first))
+    return;
+
   // Add seed cell to expansion queue and mark as active
   sdf_map_->indexToPos(first, pos);
   expanded.push_back(pos);
@@ -141,6 +153,8 @@ void FrontierMap2D::expandFrontier(const Eigen::Vector2i& first)
 
     // Examine all neighboring cells for potential cluster expansion
     for (auto nbr : nbrs) {
+      if (!sdf_map_->isInMap(nbr))
+        continue;
       int adr = toAdr(nbr);
 
       // Skip cells already processed or not satisfying frontier criteria
@@ -167,7 +181,8 @@ void FrontierMap2D::expandFrontier(const Eigen::Vector2i& first)
     for (auto cell : expanded) {
       Vector2i cell_idx;
       sdf_map_->posToIndex(cell, cell_idx);
-      frontier_flag_[toAdr(cell_idx)] = NONE;
+      if (sdf_map_->isInMap(cell_idx))
+        frontier_flag_[toAdr(cell_idx)] = NONE;
     }
   }
 }
@@ -237,6 +252,11 @@ bool FrontierMap2D::splitHorizontally(const Frontier2D& frontier, list<Frontier2
     else
       ftr2.cells_.push_back(cell);
   }
+
+  // Degenerate PCA partitions can put every cell on one side.  Keeping the
+  // original cluster avoids calling computeFrontierInfo on an empty vector.
+  if (ftr1.cells_.empty() || ftr2.cells_.empty())
+    return false;
 
   // Compute geometric properties for both frontier subdivisions
   computeFrontierInfo(ftr1);
@@ -312,7 +332,8 @@ bool FrontierMap2D::dormantSeenFrontiers(Vector2d sensor_pos, double sensor_yaw)
       for (auto cell : it->cells_) {
         Vector2i idx;
         sdf_map_->posToIndex(cell, idx);
-        frontier_flag_[toAdr(idx)] = DORMANT;
+        if (sdf_map_->isInMap(idx))
+          frontier_flag_[toAdr(idx)] = DORMANT;
       }
       // Remove frontier from active list and update tracking state
       it = frontiers_.erase(it);
@@ -375,7 +396,8 @@ bool FrontierMap2D::isAnyFrontierChanged()
         continue;
 
       // Calculate change threshold based on frontier size and configuration
-      const int change_thresh = min_view_finish_fraction_ * ftr.cells_.size();
+      const int change_thresh = std::max(
+          1, static_cast<int>(std::ceil(min_view_finish_fraction_ * ftr.cells_.size())));
       int change_num = 0;
 
       // Count cells that no longer satisfy frontier boundary criteria
@@ -407,6 +429,8 @@ int FrontierMap2D::countConnectUnknownGrids(const Eigen::Vector2d& pos)
 
   // Convert position to grid index and initialize search
   sdf_map_->posToIndex(pos, idx);
+  if (!sdf_map_->isInMap(idx))
+    return 0;
   cell_queue.push(idx);
   std::unordered_map<int, char> flag_visited;
   flag_visited[toAdr(idx)] = 1;
@@ -420,6 +444,8 @@ int FrontierMap2D::countConnectUnknownGrids(const Eigen::Vector2d& pos)
 
     // Examine all neighboring cells for unknown connectivity
     for (auto nbr : nbrs) {
+      if (!sdf_map_->isInMap(nbr))
+        continue;
       int adr = toAdr(nbr);
 
       // Skip cells not in unknown occupancy state or already visited
@@ -451,6 +477,8 @@ void FrontierMap2D::setForceDormantFrontier(const Vector2d& frontier_center)
 
   // Convert center position to grid index and mark as force dormant
   sdf_map_->posToIndex(frontier_center, idx);
+  if (!sdf_map_->isInMap(idx))
+    return;
   expanded.push_back(frontier_center);
   cell_queue.push(idx);
   frontier_flag_[toAdr(idx)] = FORCE_DORMANT;
@@ -463,6 +491,8 @@ void FrontierMap2D::setForceDormantFrontier(const Vector2d& frontier_center)
 
     // Examine neighbors for active or dormant frontier cells
     for (auto nbr : nbrs) {
+      if (!sdf_map_->isInMap(nbr))
+        continue;
       int adr = toAdr(nbr);
 
       // Only process cells that are currently active or dormant frontiers
@@ -482,7 +512,7 @@ void FrontierMap2D::setForceDormantFrontier(const Vector2d& frontier_center)
   for (auto it = frontiers_.begin(); it != frontiers_.end();) {
     Vector2i avg_idx;
     sdf_map_->posToIndex(it->average_, avg_idx);
-    if (frontier_flag_[toAdr(avg_idx)] == FORCE_DORMANT) {
+    if (sdf_map_->isInMap(avg_idx) && frontier_flag_[toAdr(avg_idx)] == FORCE_DORMANT) {
       it = frontiers_.erase(it);
     }
     else {
@@ -494,7 +524,7 @@ void FrontierMap2D::setForceDormantFrontier(const Vector2d& frontier_center)
   for (auto it = dormant_frontiers_.begin(); it != dormant_frontiers_.end();) {
     Vector2i avg_idx;
     sdf_map_->posToIndex(it->average_, avg_idx);
-    if (frontier_flag_[toAdr(avg_idx)] == FORCE_DORMANT) {
+    if (sdf_map_->isInMap(avg_idx) && frontier_flag_[toAdr(avg_idx)] == FORCE_DORMANT) {
       it = dormant_frontiers_.erase(it);
     }
     else {
@@ -539,7 +569,7 @@ void FrontierMap2D::getFrontierBoxes(vector<pair<Eigen::Vector2d, Eigen::Vector2
 
 bool FrontierMap2D::isSatisfyFrontier(const Eigen::Vector2i& idx)
 {
-  if (sdf_map_->getInflateOccupancy(idx))
+  if (!sdf_map_->isInMap(idx) || sdf_map_->getInflateOccupancy(idx) == 1)
     return false;
   // if (sdf_map_->isInMap(idx) && knownFree(idx) && isNeighborUnknown(idx))
   if (sdf_map_->isInMap(idx) && knownUnknown(idx) && isNeighborFree(idx))

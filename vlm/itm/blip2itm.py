@@ -3,8 +3,8 @@ from typing import Any, Optional
 import numpy as np
 import torch
 from PIL import Image
-import cv2
-from ..server_wrapper import ServerMixin, host_model, send_request, str_to_image
+from ..clients import BLIP2ITMClient as BLIP2ITMClient
+from ..server_wrapper import ServerMixin, host_model, str_to_image
 
 try:
     from lavis.models import load_model_and_preprocess
@@ -66,21 +66,6 @@ class BLIP2ITM:
         return itm_score
 
 
-class BLIP2ITMClient:
-    def __init__(self, port: int = 12182):
-        self.url = f"http://localhost:{port}/blip2itm"
-
-    def cosine(self, image: np.ndarray, txt: str) -> float:
-        # print(f"BLIP2ITMClient.cosine: {image.shape}, {txt}")
-        response = send_request(self.url, image=image, txt=txt)
-        return float(response["response"])
-
-    def itm_score(self, image: np.ndarray, txt: str) -> np.ndarray:
-        print(f"Question of blip2 is:{txt}")
-        response = send_request(self.url, image=image, txt=txt)
-        return float(response["itm score"])
-
-
 if __name__ == "__main__":
     import argparse
 
@@ -93,10 +78,15 @@ if __name__ == "__main__":
     class BLIP2ITMServer(ServerMixin, BLIP2ITM):
         def process_payload(self, payload: dict) -> dict:
             image = str_to_image(payload["image"])
-            return {
-                "response": self.cosine(image, payload["txt"]),
-                "itm score": self.itm_scores(image, payload["txt"]),
-            }
+            head = payload.get("head", "both")
+            if head not in ("cosine", "itm", "both"):
+                raise ValueError("Unknown BLIP2 scoring head")
+            scores = {}
+            if head != "itm":
+                scores["response"] = self.cosine(image, payload["txt"])
+            if head != "cosine":
+                scores["itm score"] = self.itm_scores(image, payload["txt"])
+            return scores
 
     blip = BLIP2ITMServer()
     print("Model loaded!")

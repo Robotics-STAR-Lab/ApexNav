@@ -3,10 +3,21 @@
 #include <exploration_manager/exploration_fsm.h>
 #include <exploration_manager/exploration_data.h>
 #include <vis_utils/planning_visualization.h>
+#include <cmath>
 
 namespace apexnav_planner {
 void ExplorationFSM::init(ros::NodeHandle& nh)
 {
+  // init() is also used to reset the planner between Habitat episodes.  Stop
+  // old callbacks first so a reset cannot leave timers/subscribers from the
+  // previous map alive.
+  exec_timer_.stop();
+  frontier_timer_.stop();
+  trigger_sub_.shutdown();
+  odom_sub_.shutdown();
+  habitat_state_sub_.shutdown();
+  confidence_threshold_sub_.shutdown();
+
   nh_ = nh;
   fp_.reset(new FSMParam);
   fd_.reset(new FSMData);
@@ -459,6 +470,8 @@ double ExplorationFSM::computeActionSafetyCost(const Vector2d& current_pos, cons
 
   Vector2d dir = step;
   double len = dir.norm();
+  if (len < 1e-9)
+    return 0.0;
   dir.normalize();
 
   double safety_cost = 0.0;
@@ -541,7 +554,7 @@ void ExplorationFSM::visualize()
 
   static int last_obj_num = 0;
   for (int i = 0; i < (int)ed_ptr->objects_.size(); ++i) {
-    int label = ed_ptr->object_labels_[i];
+    int label = i < static_cast<int>(ed_ptr->object_labels_.size()) ? ed_ptr->object_labels_[i] : -1;
     visualization_->drawCubes(vec2dTo3d(ed_ptr->objects_[i]), fp_->vis_scale_,
         visualization_->getColor(double(label) / 5.0, 1.0), "object", i, 4);
   }
@@ -638,6 +651,10 @@ void ExplorationFSM::odometryCallback(const nav_msgs::OdometryConstPtr& msg)
   fd_->odom_orient_.x() = msg->pose.pose.orientation.x;
   fd_->odom_orient_.y() = msg->pose.pose.orientation.y;
   fd_->odom_orient_.z() = msg->pose.pose.orientation.z;
+  if (fd_->odom_orient_.norm() < 1e-9)
+    fd_->odom_orient_.setIdentity();
+  else
+    fd_->odom_orient_.normalize();
 
   Eigen::Vector3d rot_x = fd_->odom_orient_.toRotationMatrix().block<3, 1>(0, 0);
   fd_->odom_yaw_ = atan2(rot_x(1), rot_x(0));
@@ -727,7 +744,7 @@ void ExplorationFSM::publishRobotMarker()
 
 void ExplorationFSM::confidenceThresholdCallback(const std_msgs::Float64ConstPtr& msg)
 {
-  if (fd_->have_confidence_)
+  if (!std::isfinite(msg->data) || msg->data < 0.0 || msg->data > 1.0)
     return;
   fd_->have_confidence_ = true;
   expl_manager_->sdf_map_->object_map2d_->setConfidenceThreshold(msg->data);

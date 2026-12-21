@@ -44,7 +44,7 @@ private:
   double du_th = 0.1;
   double dt = 0.2;
   int T = 5;
-  int delay_num;
+  int delay_num = 0;
   int max_iter = 3;
   vector<double> Q = { 10, 10, 2.5, 0.5 };
   vector<double> R = { 0.01, 0.01 };
@@ -69,7 +69,7 @@ private:
   std::vector<Eigen::Vector2d> output_buff;
 
   // control data
-  bool has_odom;
+  bool has_odom = false;
   bool receive_traj_ = false;
   double tolerance = 0.1;
   double traj_duration_;

@@ -11,6 +11,8 @@
  */
 
 #include <plan_env/object_map2d.h>
+#include <cmath>
+#include <algorithm>
 
 namespace apexnav_planner {
 ObjectMap2D::ObjectMap2D(SDFMap2D* sdf_map, ros::NodeHandle& nh)
@@ -64,7 +66,7 @@ void ObjectMap2D::setConfidenceThreshold(double val)
  * @param itm_score Image-text matching score for context weighting
  */
 void ObjectMap2D::inputObservationObjectsCloud(
-    const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> observation_clouds,
+    const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>>& observation_clouds,
     const double& itm_score)
 {
   // Only process observations in fusion mode with observation enabled
@@ -72,11 +74,11 @@ void ObjectMap2D::inputObservationObjectsCloud(
     return;
 
   // Process each observation cloud against corresponding objects
-  for (int i = 0; i < (int)observation_clouds.size(); i++) {
+  for (int i = 0; i < (int)observation_clouds.size() && i < (int)objects_.size(); i++) {
     auto observation_cloud = observation_clouds[i];
     auto object = objects_[i];
 
-    if (observation_cloud->points.empty())
+    if (!observation_cloud || observation_cloud->points.empty())
       continue;
 
     // Check overlap with each possible object classification
@@ -131,6 +133,10 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
 {
   auto object_cloud = detected_object.cloud;
 
+  if (!object_cloud || object_cloud->points.empty() || detected_object.label < 0 ||
+      detected_object.label >= 5 || !std::isfinite(detected_object.score))
+    return -1;
+
   // Initialize clustering analysis variables
   int point_num = object_cloud->points.size();
   int obj_idx = -1;
@@ -143,6 +149,8 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     Eigen::Vector2d pt_w;
     pt_w << object_cloud->points[i].x, object_cloud->points[i].y;
     sdf_map_->posToIndex(pt_w, idx);
+    if (!sdf_map_->isInMap(idx))
+      continue;
     int adr = sdf_map_->toAddress(idx);
 
     // Skip duplicate grid cells
@@ -174,6 +182,8 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
 
     // Check neighbors for existing object associations
     for (auto nbr : nbrs) {
+      if (!sdf_map_->isInMap(nbr))
+        continue;
       int nbr_adr = sdf_map_->toAddress(nbr);
       if (object_indexs_[nbr_adr] != -1) {
         // Found existing object cluster - use first match
@@ -222,7 +232,7 @@ void ObjectMap2D::updateObjectBestLabel(int obj_idx)
   for (int label = 0; label < (int)objects_[obj_idx].clouds_.size(); label++) {
     auto obs_sum = objects_[obj_idx].observation_cloud_sums_[label];
     auto score = objects_[obj_idx].confidence_scores_[label];
-    int func_score = obs_sum * score;  // Combined reliability metric
+    double func_score = obs_sum * score;  // Combined reliability metric
 
     if (func_score > max_func_score) {
       max_func_score = func_score;
@@ -236,6 +246,10 @@ void ObjectMap2D::createNewObjectCluster(
     const std::vector<Eigen::Vector2d>& cells, const DetectedObject& detected_object)
 {
   int label = detected_object.label;
+
+  if (cells.empty() || !detected_object.cloud || detected_object.cloud->points.empty() ||
+      label < 0 || label >= 5)
+    return;
 
   // Initialize new object cluster with unique ID
   ObjectCluster obj;
@@ -307,9 +321,14 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     const std::vector<Eigen::Vector2d>& new_cells, const DetectedObject& detected_object)
 {
   int label = detected_object.label;
-  const auto last_objects = objects_;
-
+  if (merged_object_id < 0 || merged_object_id >= static_cast<int>(objects_.size()) ||
+      new_cells.empty() || !detected_object.cloud || detected_object.cloud->points.empty() ||
+      label < 0 || label >= 5)
+    return;
   ObjectCluster& merged_object = objects_[merged_object_id];
+  const int last_total = merged_object.clouds_[label] ?
+      static_cast<int>(merged_object.clouds_[label]->points.size()) : 0;
+  const double last_total_confidence = merged_object.confidence_scores_[label];
   std::vector<Eigen::Vector2d> real_new_cells;
 
   // Process new spatial cells for integration
@@ -409,8 +428,6 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     merged_object.observation_cloud_sums_[label] += detected_object.cloud->points.size();
 
     // Prepare confidence fusion parameters
-    int last_total = last_objects[merged_object_id].clouds_[label]->points.size();
-    double last_total_confidence = last_objects[merged_object_id].confidence_scores_[label];
     int now_observation = detected_object.cloud->points.size();
     double now_confidence = detected_object.score;
     int now_total = merged_object.clouds_[label]->points.size();
@@ -447,6 +464,8 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
 double ObjectMap2D::fusionConfidenceScore(
     int total_num_last, double c_last, int n_num_now, double c_now, int total_now, int sum)
 {
+  if (sum <= 0)
+    return std::max(0.0, std::min(1.0, c_now));
   double n_now = (double)n_num_now;
   double w_last, w_now, final_score;
   // Calculate weighted fusion based on observation counts
@@ -591,13 +610,14 @@ void ObjectMap2D::getTopConfidenceObjectCloud(
   else {
     // Apply confidence filtering with functional scoring
     for (auto object : objects_) {
-      int max_func_score = 0, best_label = -1;
+      double max_func_score = 0.0;
+      int best_label = -1;
 
       // Find best label using functional score (observation count * confidence)
       for (int label = 0; label < (int)object.clouds_.size(); label++) {
         auto obs_sum = object.observation_cloud_sums_[label];
         auto score = object.confidence_scores_[label];
-        int func_score = obs_sum * score;
+        double func_score = obs_sum * score;
         if (func_score > max_func_score) {
           max_func_score = func_score;
           best_label = label;

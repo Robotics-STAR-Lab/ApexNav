@@ -106,7 +106,7 @@ public:
 
   int searchSingleObjectCluster(const DetectedObject& detected_object);
   void inputObservationObjectsCloud(
-      const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> observation_clouds,
+      const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>>& observation_clouds,
       const double& itm_score);
   void setConfidenceThreshold(double val);
 
@@ -211,6 +211,8 @@ inline bool ObjectMap2D::isSatisfyObject(const Eigen::Vector2d& pos)
 
 inline bool ObjectMap2D::isObjectClustered(const int& adr)
 {
+  if (adr < 0 || adr >= static_cast<int>(object_indexs_.size()))
+    return false;
   if (object_indexs_[adr] == -1)
     return false;
   return true;
@@ -328,6 +330,8 @@ inline bool ObjectMap2D::inMap(const Eigen::Vector2i& idx)
 
 inline int ObjectMap2D::getObjectGrid(const int& adr)
 {
+  if (adr < 0 || adr >= static_cast<int>(object_buffer_.size()))
+    return -1;
   return int(object_buffer_[adr]);
 }
 

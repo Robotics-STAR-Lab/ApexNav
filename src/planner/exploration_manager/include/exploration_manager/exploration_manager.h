@@ -88,6 +88,7 @@ public:
   shared_ptr<SDFMap2D> sdf_map_;              ///< Signed distance field map
   shared_ptr<Gcopter> gcopter_;               ///< Trajectory optimizer (for real-world)
   shared_ptr<KinoAstar> kinoastar_;           ///< Kinodynamic A* planner (for real-world)
+  pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> last_over_depth_object_cloud_;
 
   typedef shared_ptr<ExplorationManager> Ptr;
 

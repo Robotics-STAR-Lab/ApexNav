@@ -1,4 +1,5 @@
 #include <path_searching/astar2d.h>
+#include <cmath>
 #include <sstream>
 
 using namespace std;
@@ -20,6 +21,12 @@ void Astar2D::init(ros::NodeHandle& nh, const SDFMap2D::Ptr& sdf_map)
 
   nh.param("astar/resolution_astar", resolution_, -1.0);
   nh.param("astar/lambda_heu", lambda_heu_, -1.0);
+  if (!std::isfinite(resolution_) || !std::isfinite(lambda_heu_) || resolution_ <= 0.0 ||
+      lambda_heu_ < 0.0) {
+    ROS_ERROR("Invalid A* parameters: resolution=%f lambda_heu=%f", resolution_, lambda_heu_);
+    resolution_ = std::max(1e-3, resolution_);
+    lambda_heu_ = std::max(0.0, lambda_heu_);
+  }
   allocate_num_ = 1000000;
 
   this->sdf_map_ = sdf_map;
@@ -54,6 +61,10 @@ void Astar2D::reset()
 
 void Astar2D::setResolution(const double& res)
 {
+  if (!std::isfinite(res) || res <= 0.0) {
+    ROS_WARN("Ignoring invalid A* resolution: %f", res);
+    return;
+  }
   resolution_ = res;
   this->inv_resolution_ = 1.0 / resolution_;
 }
@@ -61,6 +72,14 @@ void Astar2D::setResolution(const double& res)
 int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d& end_pt,
     double success_dist, double max_time, int safety_mode)
 {
+  if (!sdf_map_ || path_node_pool_.empty() || max_time <= 0.0 || success_dist < 0.0 ||
+      !sdf_map_->isInMap(start_pt) || !sdf_map_->isInMap(end_pt))
+    return NO_PATH;
+
+  // Make the public search operation self-contained.  Callers may reuse the
+  // finder without remembering to clear the previous priority queue.
+  reset();
+
   Node2DPtr cur_node = path_node_pool_[0];
   cur_node->parent = nullptr;
   cur_node->position = start_pt;
@@ -139,12 +158,12 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
       double tmp_g_score = step.norm() + cur_node->g_score;
       auto node_iter = open_set_map_.find(nbr_idx);
       if (node_iter == open_set_map_.end()) {
-        neighbor = path_node_pool_[use_node_num_];
-        use_node_num_ += 1;
-        if (use_node_num_ == allocate_num_) {
+        if (use_node_num_ >= allocate_num_) {
           cout << "run out of node pool." << endl;
           return NO_PATH;
         }
+        neighbor = path_node_pool_[use_node_num_];
+        use_node_num_ += 1;
         neighbor->index = nbr_idx;
         neighbor->position = nbr_pos;
       }
