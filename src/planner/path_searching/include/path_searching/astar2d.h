@@ -66,20 +66,21 @@ private:
 
   // main data structure
   std::vector<Node2DPtr> path_node_pool_;
-  int use_node_num_, iter_num_;
+  int use_node_num_ = 0, iter_num_ = 0;
   std::priority_queue<Node2DPtr, std::vector<Node2DPtr>, NodeComparator2D> open_set_;
   std::unordered_map<Eigen::Vector2i, Node2DPtr, matrix_hash<Eigen::Vector2i>> open_set_map_;
   std::unordered_map<Eigen::Vector2i, int, matrix_hash<Eigen::Vector2i>> close_set_map_;
   std::vector<Eigen::Vector2d> path_nodes_;
-  double early_terminate_cost_;
+  double early_terminate_cost_ = 0.0;
 
   SDFMap2D::Ptr sdf_map_;
 
   // parameter
-  double margin_;
-  int allocate_num_;
-  double resolution_, inv_resolution_;
-  Eigen::Vector2d map_size_2d_, origin_;
+  double margin_ = 0.0;
+  int allocate_num_ = 0;
+  double resolution_ = 0.0, inv_resolution_ = 0.0;
+  Eigen::Vector2d map_size_2d_ = Eigen::Vector2d::Zero();
+  Eigen::Vector2d origin_ = Eigen::Vector2d::Zero();
 };
 
 }  // namespace apexnav_planner

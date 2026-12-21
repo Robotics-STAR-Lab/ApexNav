@@ -43,3 +43,6 @@ target_link_libraries(path_searching
     ${catkin_LIBRARIES}
     ${OMPL_LIBRARIES}
 )
+
+# Generate custom ROS interfaces before any consumer compiles their headers.
+add_dependencies(path_searching ${catkin_EXPORTED_TARGETS})

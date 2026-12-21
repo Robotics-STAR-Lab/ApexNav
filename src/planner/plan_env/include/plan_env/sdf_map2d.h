@@ -8,6 +8,7 @@
 #include <utility>
 #include <queue>
 #include <tuple>
+#include <cstdint>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -141,8 +142,11 @@ struct MapData2D {
 
   // Probabilistic update tracking
   vector<short> count_hit_, count_miss_, count_hit_and_miss_;  ///< Ray hit/miss counters
-  vector<char> flag_rayend_;                                   ///< Ray endpoint flags
-  char raycast_num_;                                           ///< Current raycast iteration number
+  // A map can receive more than 127 sensor frames during one episode.  Keeping
+  // the generation counter in ``char`` made it wrap quickly and caused old ray
+  // endpoints to be mistaken for the current frame.
+  vector<uint32_t> flag_rayend_;                              ///< Ray endpoint generations
+  uint32_t raycast_num_;                                      ///< Current raycast generation
   queue<int> cache_voxel_;                                     ///< Queue of voxels pending updates
 
   // Boundary tracking for efficient updates

@@ -9,7 +9,15 @@ yoloe_detector = YOLOEClient(port=12184)
 
 
 def get_segmentation(segmented_img, idx, detections, img, label, score, color):
-    object_mask = np.zeros(img.shape[:2], dtype=np.uint8)
+    # Segmentation is in unpadded image coordinates. A bounding box is not
+    # valid object evidence, especially for background pixels at other depths.
+    mask = detections.masks[idx]
+    if mask is None or mask.shape != img.shape[:2]:
+        raise ValueError("Missing or misaligned YOLOE instance mask")
+    object_mask = np.asarray(mask, dtype=np.uint8)
+    if segmented_img is None:
+        return None, object_mask
+
     bbox_denorm = detections.boxes[idx] * np.array(
         [img.shape[1], img.shape[0], img.shape[1], img.shape[0]]
     )
@@ -18,11 +26,6 @@ def get_segmentation(segmented_img, idx, detections, img, label, score, color):
     y1 = max(y1, 0)
     x2 = min(x2, img.shape[1] - 1)
     y2 = min(y2, img.shape[0] - 1)
-
-    if idx < len(detections.masks) and detections.masks[idx] is not None:
-        object_mask = detections.masks[idx].astype(np.uint8)
-    else:
-        object_mask[y1 : y2 + 1, x1 : x2 + 1] = 1
 
     contours, _ = cv2.findContours(
         object_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
@@ -65,81 +68,49 @@ def get_segmentation(segmented_img, idx, detections, img, label, score, color):
 
 
 def _get_yoloe_params(cfg):
-    yoloe_cfg = getattr(cfg, "yoloe", None)
-    if yoloe_cfg is not None:
-        return (
-            getattr(yoloe_cfg, "confidence_threshold", 0.3),
-            getattr(yoloe_cfg, "iou_threshold", 0.5),
-            getattr(yoloe_cfg, "agnostic_nms", True),
-        )
-
-    legacy_yolo_cfg = getattr(cfg, "yolo", None)
-    legacy_dino_cfg = getattr(cfg, "groundingDINO", None)
-    confidence_threshold = getattr(
-        legacy_yolo_cfg,
-        "confidence_threshold_yolo",
-        getattr(legacy_dino_cfg, "confidence_threshold_dino", 0.3),
-    )
-    iou_threshold = getattr(legacy_yolo_cfg, "iou_threshold_yolo", 0.5)
-    agnostic_nms = getattr(legacy_yolo_cfg, "agnostic_nms", True)
-    return confidence_threshold, iou_threshold, agnostic_nms
+    params = cfg.yoloe
+    return params.confidence_threshold, params.iou_threshold, params.agnostic_nms
 
 
 def _merge_labels(right_label, similar_answer):
-    right_label_list = [label.strip() for label in right_label.split("|") if label.strip()]
-    all_answer = right_label_list + [label.strip() for label in similar_answer if label.strip()]
-    all_answer = list(dict.fromkeys(all_answer))
-    return right_label_list, all_answer
+    # All target aliases share slot zero. The map holds four alternative slots.
+    targets = dict.fromkeys(v.strip() for v in right_label.split("|") if v.strip())
+    if not targets:
+        raise ValueError("A nonempty target label is required")
+    alternatives = dict.fromkeys(v.strip() for v in similar_answer if v.strip())
+    slots = dict.fromkeys(targets, 0)
+    for name in alternatives:
+        if name not in targets and len(slots) < len(targets) + 4:
+            slots[name] = len(slots) - len(targets) + 1
+    return slots
 
 
-def get_object(right_label, img, cfg, similar_answer, return_stats=False):
-    score_list = []
-    object_masks_list = []
-    segmented_img = img.copy()
-    label_list = []
-
-    right_label_list, all_answer = _merge_labels(right_label, similar_answer)
-    if not all_answer:
-        if return_stats:
-            return segmented_img, score_list, object_masks_list, label_list, {
-                "yoloe_latency_ms": 0.0
-            }
-        return segmented_img, score_list, object_masks_list, label_list
-
+def get_object(right_label, img, cfg, similar_answer, return_stats=False, *, annotate=True):
+    slots = _merge_labels(right_label, similar_answer)
     conf_thres, iou_thres, agnostic_nms = _get_yoloe_params(cfg)
-    yoloe_start = time.perf_counter()
+    started = time.perf_counter()
     detections = yoloe_detector.predict(
-        img,
-        classes=all_answer,
-        agnostic_nms=agnostic_nms,
-        conf_thres=conf_thres,
-        iou_thres=iou_thres,
+        img, classes=list(slots), agnostic_nms=agnostic_nms,
+        conf_thres=conf_thres, iou_thres=iou_thres,
     )
-    yoloe_latency_ms = (time.perf_counter() - yoloe_start) * 1000.0
-
-    for idx in range(len(detections.logits)):
-        label_detected = detections.phrases[idx]
-        score = detections.logits[idx].item()
-        if label_detected in right_label_list:
-            segmented_img, object_mask = get_segmentation(
-                segmented_img, idx, detections, img, label_detected, score, color=(255, 0, 0)
-            )
-            score_list.append(score)
-            object_masks_list.append(object_mask)
-            label_list.append(0)
-        elif label_detected in all_answer:
-            segmented_img, object_mask = get_segmentation(
-                segmented_img, idx, detections, img, label_detected, score, color=(0, 255, 0)
-            )
-            score_list.append(score)
-            object_masks_list.append(object_mask)
-            label_list.append(all_answer.index(label_detected) - len(right_label_list) + 1)
-
+    latency = (time.perf_counter() - started) * 1000.0
+    frame = img.copy() if annotate else None
+    scores, masks, labels = [], [], []
+    for idx, name in enumerate(detections.phrases):
+        if name not in slots:
+            raise ValueError(f"YOLOE returned an unrequested category: {name!r}")
+        slot = slots[name]
+        score = float(detections.logits[idx])
+        frame, mask = get_segmentation(
+            frame, idx, detections, img, name, score,
+            color=(255, 0, 0) if slot == 0 else (0, 255, 0),
+        )
+        scores.append(score)
+        masks.append(mask)
+        labels.append(slot)
     if return_stats:
-        return segmented_img, score_list, object_masks_list, label_list, {
-            "yoloe_latency_ms": yoloe_latency_ms
-        }
-    return segmented_img, score_list, object_masks_list, label_list
+        return frame, scores, masks, labels, {"yoloe_latency_ms": latency}
+    return frame, scores, masks, labels
 
 
 def get_object_with_itm(label, img, cfg):

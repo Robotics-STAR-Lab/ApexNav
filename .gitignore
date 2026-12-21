@@ -16,6 +16,8 @@ lockfiles
 
 traced_model.pt
 mobileclip_blt.ts
+ViT-B-32.pt
+yoloe-11l-seg.pt
 habitat-lab
 habitat-sim
 

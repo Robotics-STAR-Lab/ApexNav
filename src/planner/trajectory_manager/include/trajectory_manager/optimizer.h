@@ -1,5 +1,6 @@
 #ifndef _GCOPTER_HPP_
 #define _GCOPTER_HPP_
+#include <limits>
 
 #include <ros/ros.h>
 #include <ros/console.h>
@@ -163,23 +164,39 @@ public:
     B_h << 0, -1, 1, 0;
   }
 
-  inline void minco_plan()
+  inline bool minco_plan()
   {
-    if (!(kinoastar_->has_path_)) {
-      ROS_ERROR("There is no kinoastar path!!!!!!!!!!!!");
-      return;
+    final_trajes.clear();
+    if (!kinoastar_->has_path_ || kinoastar_->flat_trajs_.empty() ||
+        !std::isfinite(config_.timeResolution_) || config_.timeResolution_ <= 0.0 ||
+        config_.sparseResolution_ <= 0)
+      return false;
+    for (const auto& segment : kinoastar_->flat_trajs_) {
+      double duration = 0.0;
+      for (const auto& point : segment.traj_pts)
+        duration += point[2];
+      if (!std::isfinite(duration) || duration <= 0.0)
+        return false;
     }
-    ros::Time current = ros::Time::now();
     getState();
     visInnerPoints();
 
-    current = ros::Time::now();
     optimizer();
+    if (final_trajes.size() != kinoastar_->flat_trajs_.size())
+      return false;
+    for (const auto& trajectory : final_trajes) {
+      if (trajectory.getPieceNum() == 0 || !std::isfinite(trajectory.getTotalDuration()))
+        return false;
+      for (int i = 0; i < trajectory.getPieceNum(); ++i)
+        if (trajectory[i].getDuration() <= 0.0 || !trajectory[i].getCoeffMat().allFinite())
+          return false;
+    }
     visFinalInnerPoints();
     local_trajectory_.traj_id++;
     local_trajectory_.start_time = ros::Time::now();
     local_trajectory_.duration = final_trajes[0].getTotalDuration();
     local_trajectory_.traj = final_trajes[0];
+    return true;
   }
 
   inline void getState()
@@ -351,6 +368,10 @@ public:
     //                                    lbfgs_params);
     int result = lbfgs::lbfgs_optimize(
         x, cost, Gcopter::costFunctionCallback, NULL, NULL, this, lbfgs_params);
+    if (result < 0 || !std::isfinite(cost) || !x.allFinite()) {
+      ROS_WARN("Trajectory optimization failed with code %d", result);
+      return;
+    }
     double mincotime = (ros::Time::now() - current).toSec();
     // ROS_INFO("\033[40;36m only minco optimizer time:%f s\033[0m", mincotime);
     // std::cout << "-------------------------final-------------------------" << std::endl;
@@ -451,8 +472,10 @@ public:
   static double costFunctionCallback(void* ptr, const Eigen::VectorXd& x, Eigen::VectorXd& g)
   {
 
-    if (x.norm() > 1e4)
-      return inf;
+    if (!x.allFinite() || x.norm() > 1e4) {
+      g.setZero();
+      return std::numeric_limits<double>::infinity();
+    }
 
     Gcopter& obj = *(Gcopter*)ptr;
     obj.iter_num_ += 1;

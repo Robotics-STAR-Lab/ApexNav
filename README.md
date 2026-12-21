@@ -6,11 +6,13 @@
 
 > Built on ApexNav.
 
-This repository is a lightweight ObjectNav variant based on ApexNav. The overall Habitat + ROS pipeline is kept, while the current VLM stack in this repo uses `YOLOE` for detection and `CLIPITM` for image-text matching.
+ApexNav Lite combines [TracyLucia’s lightweight perception pipeline](https://github.com/Robotics-STAR-Lab/ApexNav/pull/42) with the [ROS 1 Noetic navigation and evaluation updates](https://github.com/Robotics-STAR-Lab/ApexNav/commit/e987fd85c734a5021c1d383378621bc415a058f1). YOLOE-11L produces instance masks. CLIP ViT-B/32 scores the current image against the target and room description. The planner receives cosine similarity on `/clip/cosine_score`.
+
+HM3Dv2 uses `llm/answers/llm_answer_hm3d.txt` offline by default. The evaluation budget is 500 actions, including STOP. A successful episode requires STOP at a distance strictly below 0.2 m. Keep these settings fixed when comparing runs. The older Lite configuration allowed 1,000 actions.
 
 ## 🛠️ Installation
 
-> Tested on Ubuntu 20.04 with ROS Noetic and Python 3.10
+> The native instructions use Ubuntu 20.04, ROS Noetic and Python 3.10. The planner can also run in a Noetic container on a newer Linux host.
 
 Please install [ROS](https://www.ros.org/) first. It is also recommended to use [Anaconda](https://www.anaconda.com/) or [Miniconda](https://docs.conda.io/en/latest/miniconda.html) to manage the Python environment.
 
@@ -35,30 +37,9 @@ cmake .. && make -j && sudo make install
 cd ../..
 ```
 
-#### 1.2 LLM (Optional)
+#### 1.2 Optional language model
 
-You can use Ollama locally:
-
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-ollama pull qwen3:8b
-```
-
-If you do not want to use an LLM, change `llm.llm_client.llm_client` to `none` in the config files under `config/`.
-
-#### 1.3 Model Weights Download
-
-Download the following model weights and place them in the `data/` directory:
-
-```bash
-mkdir -p data
-```
-
-- `yoloe-11l-seg.pt`:
-
-```bash
-wget -O data/yoloe-11l-seg.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yoloe-11l-seg.pt
-```
+The cached HM3Dv2 prompts cover all six target categories. In `cache_only` mode, a missing label raises an error. To use a live backend for other targets, install `pip install -e '.[llm]'` after setup and select `ollama` or `deepseek` in the corresponding dataset configuration. Supply `DEEPSEEK_API_KEY` through the environment if needed.
 
 ### 2. Setup Python Environment
 
@@ -115,13 +96,24 @@ pip install -e habitat-baselines
 cd ..
 ```
 
-**Note:** Numpy-related warnings or dependency-conflict messages during Habitat installation can usually be ignored. Installing this repository in the next step will pin the required versions, including `numpy==1.23.5` and `numba==0.60.0`.
+Check the environment with `python -m pip check` after installation.
 
 #### 2.5 Install This Repository
 
 ```bash
 pip install -e .
 ```
+
+#### 2.6 Lite weights
+
+YOLOE uses `yoloe-11l-seg.pt` for segmentation and `mobileclip_blt.ts` for encoding class names. The second service uses `ViT-B-32.pt` for image-text matching. Keep the three weights together under `data/`. Run these commands from the repository root after cloning.
+
+```bash
+python3 tools/model_assets.py
+python3 tools/model_assets.py --offline
+```
+
+The second command checks the SHA-256 of each file without downloading anything. Model weights and scene data are distributed separately under their respective terms.
 
 ## 📥 Datasets Download
 > Official Reference: https://github.com/facebookresearch/habitat-lab/blob/main/DATASETS.md
@@ -201,6 +193,8 @@ data
 │       ├── 17DRP5sb8fy
 │       ├── 1LXtFkjw3qL
 │       ├── .....
+├── mobileclip_blt.ts
+├── ViT-B-32.pt
 └── yoloe-11l-seg.pt
 ```
 
@@ -228,7 +222,7 @@ python -m vlm.itm.clipitm --port 12182
 python -m vlm.detector.yoloe --port 12184
 ```
 
-Wait until the YOLOE terminal prints `YOLOE warmup complete!` and `Hosting on port 12184...` before starting Habitat evaluation.
+Check `http://127.0.0.1:12182/health` and `http://127.0.0.1:12184/health` for the `clipitm` and `yoloe` services before starting Habitat.
 
 ### 3. Launch RViz and the main planner
 
@@ -246,12 +240,16 @@ python habitat_evaluation.py --dataset hm3dv1
 python habitat_evaluation.py --dataset hm3dv2
 python habitat_evaluation.py --dataset mp3d
 
-# Evaluate one specific episode
+# Evaluate one specific episode. Index 10 selects the eleventh task.
 python habitat_evaluation.py --dataset hm3dv2 test_epi_num=10
 
 # Save evaluation videos
 python habitat_evaluation.py --dataset hm3dv2 need_video=true
 ```
+
+The default HM3Dv2 directory is `videos/lite_hm3dv2_val/`. Check `metrics/summary.json` and `metrics/episodes/` for the results, action sequences and model timings. Reuse the same directory and configuration to resume completed episodes. Choose a new directory when changing weights or settings.
+
+Run `python -m unittest discover -s tests` in the evaluation environment to check action handling, projection, model responses and saved results.
 
 ### 5. Manual control in Habitat
 

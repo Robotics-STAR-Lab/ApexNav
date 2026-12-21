@@ -97,7 +97,7 @@ def main(cfg: DictConfig) -> None:
 
     cfg = patch_config(cfg)
     _absolutize_habitat_paths(cfg)
-    env_count = cfg.test_epi_num
+    env_count = 0 if cfg.test_epi_num == -1 else cfg.test_epi_num
     print(env_count)
     cfg_rgb_sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.rgb_sensor
 
@@ -143,9 +143,9 @@ def main(cfg: DictConfig) -> None:
     vel_control.ang_vel_is_local = True
 
     print("Environment creation successful")
-    while env_count:
-        env.current_episode = next(env.episode_iterator)
-        env_count -= 1
+    if not 0 <= env_count < len(env.episodes):
+        raise ValueError("Requested episode is outside the dataset")
+    env.current_episode = env.episodes[env_count]
     observations = env.reset()
     observations["rgb"] = transform_rgb_bgr(observations["rgb"])
 

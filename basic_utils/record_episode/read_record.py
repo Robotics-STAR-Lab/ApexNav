@@ -2,6 +2,13 @@ import re
 import os
 
 
+def _extract(pattern, text, field):
+    match = re.search(pattern, text)
+    if match is None:
+        raise ValueError(f"Missing {field} in evaluation record")
+    return match.group(1)
+
+
 def read_record(continue_path, flag_once=False):
     """
     Read navigation metrics from evaluation record file
@@ -16,9 +23,7 @@ def read_record(continue_path, flag_once=False):
         
     Returns:
         tuple: (num_total, num_success, spl_all, soft_spl_all,
-                distance_to_goal_all, distance_to_goal_reward_all, last_time,
-                clip_client_total_ms, clip_server_total_ms,
-                clip_model_total_ms, yoloe_total_ms)
+                distance_to_goal_all, distance_to_goal_reward_all, last_time)
                 
     Metrics returned:
         - num_total: Total number of episodes completed
@@ -28,10 +33,6 @@ def read_record(continue_path, flag_once=False):
         - distance_to_goal_all: Cumulative distance to goal
         - distance_to_goal_reward_all: Cumulative distance-based rewards
         - last_time: Time spent on last episode
-        - clip_client_total_ms: Cumulative CLIP client time in milliseconds
-        - clip_server_total_ms: Cumulative CLIP server time in milliseconds
-        - clip_model_total_ms: Cumulative CLIP model time in milliseconds
-        - yoloe_total_ms: Cumulative YOLOE inference time in milliseconds
     """
     # Initialize variables to store the metrics
     num_total = 0
@@ -41,10 +42,6 @@ def read_record(continue_path, flag_once=False):
     distance_to_goal_all = 0.0
     distance_to_goal_reward_all = 0.0
     last_time = 0.0
-    clip_client_total_ms = 0.0
-    clip_server_total_ms = 0.0
-    clip_model_total_ms = 0.0
-    yoloe_total_ms = 0.0
 
     # Return directly for single run
     if flag_once:
@@ -56,71 +53,57 @@ def read_record(continue_path, flag_once=False):
             distance_to_goal_all,
             distance_to_goal_reward_all,
             last_time,
-            clip_client_total_ms,
-            clip_server_total_ms,
-            clip_model_total_ms,
-            yoloe_total_ms,
         )
     # Confirm file exists
-    if os.path.exists(continue_path):
-        with open(continue_path, "r") as file:
-            content = file.read()
+    if not os.path.exists(continue_path):
+        return (
+            num_total,
+            num_success,
+            spl_all,
+            soft_spl_all,
+            distance_to_goal_all,
+            distance_to_goal_reward_all,
+            last_time,
+        )
 
-        # Use regex to extract the topmost data block
-        records = re.split(r"Scene ID: ", content)
-        if len(records) > 1:
-            latest_record = records[1]  # Take the first record
+    with open(continue_path, "r", encoding="utf-8") as file:
+        content = file.read()
 
-            # Extract total metrics
-            num_success = int(
-                re.search(r"Total Success\s+\|\s+(\d+)", latest_record).group(1)
-            )
-            spl_all = float(
-                re.search(r"Total SPL\s+\|\s+([\d\.]+)", latest_record).group(1)
-            )
-            soft_spl_all = float(
-                re.search(r"Total Soft SPL\s+\|\s+([\d\.]+)", latest_record).group(1)
-            )
-            distance_to_goal_all = float(
-                re.search(
-                    r"Total Distance to Goal\s+\|\s+([\d\.]+)", latest_record
-                ).group(1)
-            )
+    # The writer prepends each record, so the first block is the latest one.
+    records = re.split(r"Scene ID: ", content)
+    if len(records) <= 1:
+        return (
+            num_total,
+            num_success,
+            spl_all,
+            soft_spl_all,
+            distance_to_goal_all,
+            distance_to_goal_reward_all,
+            last_time,
+        )
 
-            # Extract task number and time spent
-            num_total = int(
-                re.search(r"No\.(\d+) task is finished", latest_record).group(1)
-            )
-            last_time = float(
-                re.search(
-                    r"(\d+\.\d+) seconds spend in this task", latest_record
-                ).group(1)
-            )
-            clip_client_total_ms_match = re.search(
-                r"CLIP Client Total ms:\s+([\d\.]+)", latest_record
-            )
-            if clip_client_total_ms_match:
-                clip_client_total_ms = float(clip_client_total_ms_match.group(1))
+    latest_record = records[1]
+    try:
+        num_success = int(
+            _extract(r"Total Success\s+\|\s+(-?\d+)", latest_record, "Total Success")
+        )
+        spl_all = float(
+            _extract(r"Total SPL\s+\|\s+([-+]?\d*\.?\d+)", latest_record, "Total SPL")
+        )
+        soft_spl_all = float(_extract(
+            r"Total Soft SPL\s+\|\s+([-+]?\d*\.?\d+)", latest_record, "Total Soft SPL"))
+        distance_to_goal_all = float(_extract(
+            r"Total Distance to Goal\s+\|\s+([-+]?\d*\.?\d+)", latest_record,
+            "Total Distance to Goal"))
+        num_total = int(
+            _extract(r"No\.(\d+) task is finished", latest_record, "episode count")
+        )
+        last_time = float(_extract(
+            r"([-+]?\d*\.?\d+) seconds spend in this task", latest_record, "episode time"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Could not parse evaluation record {continue_path!r}") from exc
 
-            clip_server_total_ms_match = re.search(
-                r"CLIP Server Total ms:\s+([\d\.]+)", latest_record
-            )
-            if clip_server_total_ms_match:
-                clip_server_total_ms = float(clip_server_total_ms_match.group(1))
-
-            clip_model_total_ms_match = re.search(
-                r"CLIP Model Total ms:\s+([\d\.]+)", latest_record
-            )
-            if clip_model_total_ms_match:
-                clip_model_total_ms = float(clip_model_total_ms_match.group(1))
-
-            yoloe_total_ms_match = re.search(
-                r"YOLOE Total ms:\s+([\d\.]+)", latest_record
-            )
-            if yoloe_total_ms_match:
-                yoloe_total_ms = float(yoloe_total_ms_match.group(1))
-
-        print("Successfully read the previous set of metrics")
+    print("Successfully read the previous set of metrics")
 
     return (
         num_total,
@@ -130,8 +113,4 @@ def read_record(continue_path, flag_once=False):
         distance_to_goal_all,
         distance_to_goal_reward_all,
         last_time,
-        clip_client_total_ms,
-        clip_server_total_ms,
-        clip_model_total_ms,
-        yoloe_total_ms,
     )

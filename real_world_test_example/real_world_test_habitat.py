@@ -30,23 +30,15 @@ from basic_utils.object_point_cloud_utils.object_point_cloud import (
 )
 
 
-def inverse_habitat_publisher_transform(sensor_pose_msg):
-    """
-    Inverse transform to recover original Habitat gps and compass from ROS sensor_pose.
-    """
+def inverse_habitat_publisher_transform(sensor_pose_msg, height=0.88):
+    """Invert the Habitat optical pose, including tilt and the configured camera offset."""
     pos = sensor_pose_msg.pose.pose.position
     orn = sensor_pose_msg.pose.pose.orientation
-
-    # Invert position transform:
-    gps = np.array([-pos.y, pos.z - 0.88, -pos.x], dtype=np.float32)
-
-    # Invert orientation transform:
-    euler = tft.euler_from_quaternion([orn.x, orn.y, orn.z, orn.w])
-    compass_scalar = euler[2] + np.pi / 2.0
-    # Habitat compass is a single-element array
-    compass = np.array([compass_scalar], dtype=np.float32)
-
-    return gps, compass
+    gps = np.array([-pos.y, pos.z - height, -pos.x], dtype=np.float32)
+    forward = tft.quaternion_matrix([orn.x, orn.y, orn.z, orn.w])[:3, 2]
+    compass = np.array([np.arctan2(forward[1], forward[0])], dtype=np.float32)
+    pitch = np.arctan2(forward[2], np.hypot(forward[0], forward[1]))
+    return gps, compass, pitch
 
 
 class RealWorldNode:
@@ -111,7 +103,9 @@ class RealWorldNode:
         llm_cfg = self.config.llm
         self.llm_answer_path = llm_cfg.llm_answer_path
         self.llm_response_path = llm_cfg.llm_response_path
-        self.llm_client = llm_cfg.llm_client.llm_client
+        # Keep the complete client configuration.  ``read_answer`` accepts the
+        # same object as the simulation runners and needs the Ollama model name.
+        self.llm_client = llm_cfg.llm_client
 
         # Label will be provided via ROS topic `/detector/label` (std_msgs/String)
         # Initialize empty/defaults; actual values will be set in `label_callback`.
@@ -163,10 +157,12 @@ class RealWorldNode:
             )
 
             # Use inverse transform to recover original Habitat observations format
-            gps, compass = inverse_habitat_publisher_transform(sensor_pose_msg)
+            sensor = self.config.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor
+            gps, compass, pitch = inverse_habitat_publisher_transform(sensor_pose_msg, sensor.position[1])
 
             observations = {
                 "depth": depth_cv,
+                "camera_pitch": pitch,
                 "gps": gps,
                 "compass": compass,  # Already a numpy array from inverse function
             }
@@ -196,6 +192,9 @@ class RealWorldNode:
             return
         self.processing_value = True
         try:
+            if self.label is None:
+                rospy.logwarn_throttle(5.0, "value: waiting for target label")
+                return
             stamp = rgb_msg.header.stamp
             time_diff = abs((stamp - sensor_pose_msg.header.stamp).to_sec())
             if time_diff > 0.1:

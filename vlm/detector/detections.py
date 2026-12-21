@@ -2,12 +2,12 @@ from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
-import torch
 
-try:
-    from torchvision.ops import box_convert
-except ImportError:
-    print("Could not import box_convert. This is OK if you are only using the client.")
+
+def _array(data):
+    if hasattr(data, "detach"):
+        data = data.detach().cpu().numpy()
+    return np.asarray(data, dtype=np.float32)
 
 
 class ObjectDetections:
@@ -18,24 +18,38 @@ class ObjectDetections:
 
     def __init__(
         self,
-        boxes: torch.Tensor,
-        logits: torch.Tensor,
+        boxes: np.ndarray,
+        logits: np.ndarray,
         phrases: List[str],
         image_source: Optional[np.ndarray],
         fmt: str = "cxcywh",
         masks: Optional[List[Optional[np.ndarray]]] = None,
     ):
         self.image_source = image_source
-        if fmt != "xyxy":
-            self.boxes = box_convert(boxes=boxes, in_fmt=fmt, out_fmt="xyxy")
-        else:
-            self.boxes = boxes
+        boxes = _array(boxes)
+        if boxes.size == 0:
+            boxes = boxes.reshape(0, 4)
+        logits = _array(logits)
+        if (boxes.shape != (len(phrases), 4) or logits.shape != (len(phrases),)
+                or not np.isfinite(boxes).all() or not np.isfinite(logits).all()
+                or np.any(logits < 0) or np.any(logits > 1)
+                or not all(isinstance(p, str) for p in phrases)):
+            raise ValueError("Invalid detector boxes, scores or labels")
+        if fmt == "cxcywh":
+            center, half = boxes[:, :2], boxes[:, 2:] / 2
+            boxes = np.concatenate([center - half, center + half], axis=1)
+        elif fmt != "xyxy":
+            raise ValueError(f"Unsupported bounding box format: {fmt}")
+        self.boxes = boxes
         self.logits = logits
-        self.phrases = phrases
-        if masks is None:
-            self.masks = [None] * len(self.phrases)
-        else:
-            self.masks = masks
+        self.phrases = list(phrases)
+        self.masks = [None] * len(phrases) if masks is None else list(masks)
+        if len(self.masks) != len(self.phrases):
+            raise ValueError("Expected one mask per detection")
+        for mask in self.masks:
+            if mask is not None and (mask.ndim != 2 or
+                    (image_source is not None and mask.shape != image_source.shape[:2])):
+                raise ValueError("Mask dimensions must match the source image")
         self._annotated_frame: Optional[np.ndarray] = None
 
     @property
@@ -70,7 +84,7 @@ class ObjectDetections:
         Args:
             conf_thresh (float): Confidence threshold to filter detections.
         """
-        keep: torch.Tensor = torch.ge(self.logits, conf_thresh)  # >=
+        keep: np.ndarray = self.logits >= conf_thresh
         self._filter(keep)
 
     def filter_by_class(self, classes: List[str]) -> None:
@@ -79,12 +93,12 @@ class ObjectDetections:
         Args:
             classes (List[str]): List of classes to keep.
         """
-        keep: torch.Tensor = torch.tensor(
-            [p in classes for p in self.phrases], dtype=torch.bool
+        keep: np.ndarray = np.asarray(
+            [p in classes for p in self.phrases], dtype=bool
         )
         self._filter(keep)
 
-    def _filter(self, keep: torch.Tensor) -> None:
+    def _filter(self, keep: np.ndarray) -> None:
         """Filters detections in-place."""
         # Return early if no detections to filter
         if keep.all():
@@ -125,8 +139,8 @@ class ObjectDetections:
         """
         return cls(
             image_source=image_source,
-            boxes=torch.tensor(json_dict["boxes"], dtype=torch.float32).reshape(-1, 4),
-            logits=torch.tensor(json_dict["logits"], dtype=torch.float32),
+            boxes=np.asarray(json_dict["boxes"]),
+            logits=np.asarray(json_dict["logits"]),
             phrases=json_dict["phrases"],
             fmt="xyxy",
             masks=json_dict.get("masks"),
@@ -135,8 +149,8 @@ class ObjectDetections:
 
 def annotate(
     image_source: np.ndarray,
-    boxes: torch.Tensor,
-    logits: torch.Tensor,
+    boxes: np.ndarray,
+    logits: np.ndarray,
     phrases: List[str],
 ) -> np.ndarray:
     """
@@ -144,10 +158,10 @@ def annotate(
 
     Args:
         image_source (np.ndarray): Input image in numpy array format.
-        boxes (torch.Tensor): A tensor of shape (N, 4) containing the bounding boxes
+        boxes (np.ndarray): A tensor of shape (N, 4) containing the bounding boxes
             for each object in the image. The bounding boxes should be in the format
             (x1, y1, x2, y2).
-        logits (torch.Tensor): A tensor of shape (N, C) containing the confidence
+        logits (np.ndarray): A tensor of shape (N, C) containing the confidence
             scores for each object in the image.
         phrases (List[str]): A list of strings containing the class names for each
             object in the image.
@@ -160,10 +174,6 @@ def annotate(
 
     # Draw bounding boxes, class names, and scores on image
     for box, prob, phrase in zip(boxes, logits, phrases):
-        # Convert tensor to numpy array
-        box = box.detach().cpu().numpy()
-        prob = prob.detach().cpu().numpy()
-
         # If the box appears to be in normalized coordinates, de-normalize using the
         # image dimensions
         if box.max() <= 1:

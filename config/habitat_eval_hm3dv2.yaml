@@ -12,7 +12,7 @@ habitat:
     split: val
     data_path: data/datasets/objectnav/hm3d/v2/{split}/{split}.json.gz # HM3D-v2 dataset
   environment:
-    max_episode_steps: 1000
+    max_episode_steps: 500
     iterator_options:
       cycle: false
       shuffle: false
@@ -50,11 +50,11 @@ llm:
   llm_answer_path: llm/answers/llm_answer_hm3d.txt
   llm_response_path: llm/answers/llm_response_list.txt
   llm_client:
-    llm_client: ollama # deepseek, ollama or none
+    llm_client: cache_only # cache_only, deepseek, ollama or none
     ollama: "qwen3:8b"
 
 record_file_name: "record.txt"
 continue_file_name: "continue.txt"
 need_video: false
-video_output_path: "videos/test_hm3dv2_{split}"
+video_output_path: "videos/lite_hm3dv2_{split}"
 test_epi_num: -1

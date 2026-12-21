@@ -2,11 +2,9 @@ import os
 import threading
 from typing import Any, List, Optional, Tuple
 
-import cv2
 import numpy as np
-import torch
 
-from basic_utils.path_utils import PROJECT_ROOT, WORKSPACE_ROOT, resolve_existing_path
+from basic_utils.path_utils import resolve_existing_path
 from vlm.detector.detections import ObjectDetections
 
 from ..server_wrapper import (
@@ -18,12 +16,6 @@ from ..server_wrapper import (
     str_to_image,
 )
 
-try:
-    from ultralytics import YOLOE
-except Exception:
-    print("Could not import ultralytics YOLOE. This is OK if you are only using the client.")
-
-
 YOLOE_WEIGHTS = "data/yoloe-11l-seg.pt"
 
 
@@ -34,22 +26,20 @@ class YOLOEDetector:
         image_size: int = 640,
         device: Optional[str] = None,
     ) -> None:
-        weights = resolve_existing_path(
-            os.environ.get("YOLOE_WEIGHTS", weights),
-            WORKSPACE_ROOT / "data/yoloe-11l-seg.pt",
-            PROJECT_ROOT / "data/yoloe-11l-seg.pt",
-        )
+        import torch
+        from ultralytics import YOLOE
+
+        weights = resolve_existing_path(weights)
         if device is None:
             device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
         self.weights = weights
         self.image_size = image_size
         self.device = device
-        self.model = YOLOE(weights)
+        self.model = YOLOE(weights).to(self.device)
         self._predict_lock = threading.Lock()
         self._cached_classes: Tuple[str, ...] = ()
         self._cached_text_pe: Optional[Any] = None
-        self._supports_text_pe_cache = hasattr(self.model, "get_text_pe")
 
     def warmup(self) -> None:
         dummy_image = np.zeros((self.image_size, self.image_size, 3), dtype=np.uint8)
@@ -63,6 +53,8 @@ class YOLOEDetector:
         iou_thres: float = 0.45,
         agnostic_nms: bool = True,
     ) -> ObjectDetections:
+        import torch
+
         classes = self._normalize_classes(classes)
 
         if not classes:
@@ -72,7 +64,9 @@ class YOLOEDetector:
             self._apply_classes(classes)
             with torch.inference_mode():
                 result = self.model.predict(
-                    source=image,
+                    # Habitat and CLIP use RGB. Ultralytics expects BGR NumPy inputs.
+                    source=np.ascontiguousarray(image[:, :, ::-1]),
+                    retina_masks=True,
                     conf=conf_thres,
                     iou=iou_thres,
                     agnostic_nms=agnostic_nms,
@@ -107,8 +101,8 @@ class YOLOEDetector:
     @staticmethod
     def _empty_detections(image: np.ndarray) -> ObjectDetections:
         return ObjectDetections(
-            boxes=torch.empty((0, 4), dtype=torch.float32),
-            logits=torch.empty((0,), dtype=torch.float32),
+            boxes=np.empty((0, 4), dtype=np.float32),
+            logits=np.empty((0,), dtype=np.float32),
             phrases=[],
             masks=[],
             image_source=image,
@@ -116,65 +110,25 @@ class YOLOEDetector:
         )
 
     def _apply_classes(self, classes: Tuple[str, ...]) -> None:
-        classes_list = list(classes)
+        import torch
 
-        # Some YOLOE builds do not keep class prompts reliably across inference calls.
-        # Keep applying prompts on every request, but cache the text embeddings so we only
-        # recompute them when the class list changes.
-        if self._supports_text_pe_cache:
-            if self._cached_text_pe is None or classes != self._cached_classes:
-                with torch.inference_mode():
-                    self._cached_text_pe = self.model.get_text_pe(classes_list)
-                self._cached_classes = classes
-
-            try:
-                self._set_model_classes(classes_list, self._cached_text_pe)
-                return
-            except TypeError:
-                self._supports_text_pe_cache = False
-                self._cached_text_pe = None
-                self._cached_classes = ()
-
-        self._set_model_classes(classes_list)
-
-    def _set_model_classes(
-        self,
-        classes: List[str],
-        text_pe: Optional[Any] = None,
-    ) -> None:
-        self._reset_uninitialized_predictor()
-        try:
-            if text_pe is None:
-                self.model.set_classes(classes)
-            else:
-                self.model.set_classes(classes, text_pe)
-        except AttributeError as exc:
-            if "'NoneType' object has no attribute 'names'" not in str(exc):
-                raise
-            self.model.predictor = None
-            if text_pe is None:
-                self.model.set_classes(classes)
-            else:
-                self.model.set_classes(classes, text_pe)
-
-    def _reset_uninitialized_predictor(self) -> None:
-        predictor = getattr(self.model, "predictor", None)
-        if predictor is not None and getattr(predictor, "model", None) is None:
-            self.model.predictor = None
+        # Text features belong to the ordered vocabulary. Keep the last one only.
+        if classes != self._cached_classes:
+            with torch.inference_mode():
+                self._cached_text_pe = self.model.get_text_pe(list(classes))
+            self._cached_classes = classes
+        self.model.set_classes(list(classes), self._cached_text_pe)
 
     @staticmethod
-    def _extract_masks(result, image_shape: tuple[int, int]) -> List[Optional[np.ndarray]]:
+    def _extract_masks(result, image_shape: Tuple[int, int]) -> List[np.ndarray]:
+        # A direct resize from the letterboxed model input shifts projected points.
+        # retina_masks=True already reverses padding and scaling at the source.
         if result.masks is None or result.masks.data is None:
-            return [None] * len(result.boxes)
-
-        mask_data = result.masks.data.detach().cpu().numpy()
-        height, width = image_shape
-        masks: List[Optional[np.ndarray]] = []
-        for mask in mask_data:
-            if mask.shape != (height, width):
-                mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
-            masks.append((mask > 0.5).astype(np.uint8))
-        return masks
+            raise ValueError("YOLOE segmentation returned boxes without masks")
+        masks = result.masks.data.detach().cpu().numpy()
+        if masks.shape != (len(result.boxes), *image_shape):
+            raise ValueError("YOLOE masks do not match the original image or detection count")
+        return [mask > 0.5 for mask in masks]
 
 
 class YOLOEClient:
@@ -197,22 +151,11 @@ class YOLOEClient:
             conf_thres=conf_thres,
             iou_thres=iou_thres,
         )
-        masks = []
-        for mask_str in response.get("masks", []):
-            if mask_str is None:
-                masks.append(None)
-                continue
-            masks.append(str_to_bool_arr(mask_str, shape=tuple(image_numpy.shape[:2])))
-        while len(masks) < len(response["phrases"]):
-            masks.append(None)
-        return ObjectDetections(
-            boxes=torch.tensor(response["boxes"], dtype=torch.float32).reshape(-1, 4),
-            logits=torch.tensor(response["logits"], dtype=torch.float32),
-            phrases=response["phrases"],
-            masks=masks,
-            image_source=image_numpy,
-            fmt="xyxy",
-        )
+        masks = response.get("masks")
+        if not isinstance(masks, list) or len(masks) != len(response["phrases"]):
+            raise ValueError("YOLOE response has an invalid mask count")
+        decoded = [str_to_bool_arr(mask, image_numpy.shape[:2]) for mask in masks]
+        return ObjectDetections.from_json({**response, "masks": decoded}, image_numpy)
 
 
 if __name__ == "__main__":
@@ -238,12 +181,18 @@ if __name__ == "__main__":
             )
             response = detections.to_json()
             response["masks"] = [
-                None if mask is None else bool_arr_to_str(mask.astype(np.uint8))
+                bool_arr_to_str(mask)
                 for mask in detections.masks
             ]
             return response
 
-    yoloe = YOLOEServer(weights=args.weights, image_size=args.imgsz)
+    # Ultralytics resolves the text encoder relative to the process directory.
+    weights = resolve_existing_path(args.weights)
+    encoder = os.path.join(os.path.dirname(weights), "mobileclip_blt.ts")
+    if not os.path.isfile(encoder):
+        parser.error(f"Missing {encoder}. Run python3 tools/model_assets.py")
+    os.chdir(os.path.dirname(weights))
+    yoloe = YOLOEServer(weights=weights, image_size=args.imgsz)
     print("Model loaded!")
     print("Warming up YOLOE model...")
     yoloe.warmup()

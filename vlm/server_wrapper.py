@@ -1,7 +1,6 @@
 import base64
-import os
+import binascii
 import random
-import threading
 import time
 from typing import Any, Dict
 
@@ -24,105 +23,105 @@ def host_model(model: Any, name: str, port: int = 5000) -> None:
     Hosts a model as a REST API using Flask.
     """
     app = Flask(__name__)
-    request_lock = threading.Lock()
+
+    @app.get("/health")
+    def health():
+        return jsonify(model=name, ready=True)
 
     @app.route(f"/{name}", methods=["POST"])
     def process_request() -> Dict[str, Any]:
-        payload = request.json
-        with request_lock:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="Request body must be a JSON object"), 400
+        try:
             return jsonify(model.process_payload(payload))
+        except (KeyError, TypeError, ValueError) as exc:
+            return jsonify(error=str(exc)), 400
 
-    app.run(host="localhost", port=port)
+    # Model objects are generally backed by a single GPU context.  Serializing
+    # requests here prevents Flask's development server from entering inference
+    # concurrently when multiple clients are active.
+    app.run(host="127.0.0.1", port=port, threaded=False)
 
 
 def bool_arr_to_str(arr: np.ndarray) -> str:
     """Converts a boolean array to a string."""
-    packed_str = base64.b64encode(arr.tobytes()).decode()
-    return packed_str
+    bool_array = np.asarray(arr, dtype=np.bool_)
+    return base64.b64encode(bool_array.tobytes()).decode("ascii")
 
 
 def str_to_bool_arr(s: str, shape: tuple) -> np.ndarray:
     """Converts a string to a boolean array."""
-    # Convert the string back into bytes using base64 decoding
-    bytes_ = base64.b64decode(s)
-
-    # Convert bytes to np.uint8 array
-    bytes_array = np.frombuffer(bytes_, dtype=np.uint8)
-
-    # Reshape the data back into a boolean array
-    unpacked = bytes_array.reshape(shape)
-    return unpacked
+    if not isinstance(shape, tuple) or not shape or any(int(v) < 0 for v in shape):
+        raise ValueError(f"Invalid mask shape: {shape!r}")
+    try:
+        bytes_ = base64.b64decode(s, validate=True)
+    except (binascii.Error, TypeError) as exc:
+        raise ValueError("Mask payload is not valid base64") from exc
+    expected = int(np.prod(shape, dtype=np.int64))
+    if len(bytes_) != expected:
+        raise ValueError(
+            f"Mask payload has {len(bytes_)} values, expected {expected} for shape {shape}"
+        )
+    return np.frombuffer(bytes_, dtype=np.bool_).reshape(shape)
 
 
 def image_to_str(img_np: np.ndarray, quality: float = 90.0) -> str:
-    encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
-    retval, buffer = cv2.imencode(".jpg", img_np, encode_param)
-    img_str = base64.b64encode(buffer).decode("utf-8")
-    return img_str
+    if not isinstance(img_np, np.ndarray) or img_np.ndim not in (2, 3):
+        raise ValueError("Image must be a 2D or 3D numpy array")
+    if img_np.ndim == 3:
+        if img_np.shape[2] != 3:
+            raise ValueError("Expected RGB image")
+        img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+    quality_int = max(0, min(100, int(quality)))
+    retval, buffer = cv2.imencode(
+        ".jpg", img_np, [int(cv2.IMWRITE_JPEG_QUALITY), quality_int]
+    )
+    if not retval:
+        raise ValueError("OpenCV could not encode the image")
+    return base64.b64encode(buffer).decode("ascii")
 
 
 def str_to_image(img_str: str) -> np.ndarray:
-    img_bytes = base64.b64decode(img_str)
+    try:
+        img_bytes = base64.b64decode(img_str, validate=True)
+    except (binascii.Error, TypeError) as exc:
+        raise ValueError("Image payload is not valid base64") from exc
     img_arr = np.frombuffer(img_bytes, dtype=np.uint8)
     img_np = cv2.imdecode(img_arr, cv2.IMREAD_ANYCOLOR)
-    return img_np
+    if img_np is None:
+        raise ValueError("OpenCV could not decode the image")
+    return cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB) if img_np.ndim == 3 else img_np
 
 
-def send_request(url: str, **kwargs: Any) -> dict:
-    response = {}
-    for attempt in range(10):
+def send_request(url: str, retries: int = 3, **kwargs: Any) -> dict:
+    """Send one model request with bounded retries and useful errors."""
+    if retries < 1:
+        raise ValueError("retries must be at least 1")
+    last_error = None
+    for attempt in range(retries):
         try:
-            response = _send_request(url, **kwargs)
-            break
-        except Exception as e:
-            if attempt == 9:
-                print(e)
-                exit()
-            else:
-                print(f"Error: {e}. Retrying in 20-30 seconds...")
-                time.sleep(20 + random.random() * 10)
-
-    return response
+            return _send_request(url, **kwargs)
+        except (OSError, requests.RequestException, TimeoutError, ValueError) as exc:
+            last_error = exc
+            if attempt + 1 < retries:
+                delay = min(5.0, 0.5 * (2**attempt)) + random.random() * 0.25
+                print(f"Error: {exc}. Retrying in {delay:.2f} seconds...")
+                time.sleep(delay)
+    raise RuntimeError(f"Request to {url} failed after {retries} attempts") from last_error
 
 
 def _send_request(url: str, **kwargs: Any) -> dict:
-    request_timeout = float(
-        kwargs.pop("request_timeout", os.environ.get("VLM_REQUEST_TIMEOUT", 120))
-    )
-
-    # Create a payload dict which is a clone of kwargs but all np.array values are
-    # converted to strings
-    payload = {}
-    for k, v in kwargs.items():
-        if isinstance(v, np.ndarray):
-            payload[k] = image_to_str(v, quality=kwargs.get("quality", 90))
-        else:
-            payload[k] = v
-    # Set the headers
-    headers = {"Content-Type": "application/json"}
-
-    deadline = time.monotonic() + request_timeout
-    while True:
-        remaining_timeout = deadline - time.monotonic()
-        if remaining_timeout <= 0:
-            raise Exception(f"Request timed out after {request_timeout} seconds")
-
-        try:
-            resp = requests.post(
-                url, headers=headers, json=payload, timeout=remaining_timeout
-            )
-            if resp.status_code == 200:
-                result = resp.json()
-                break
-            else:
-                raise Exception("Request failed")
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.RequestException,
-        ) as e:
-            print(e)
-            if time.monotonic() >= deadline:
-                raise Exception(f"Request timed out after {request_timeout} seconds")
-            time.sleep(min(1.0, deadline - time.monotonic()))
-
+    # Each GPU server already handles one request at a time. Client-side lock
+    # files could outlive a crashed process or be stolen by a concurrent retry.
+    payload = {
+        key: image_to_str(value, quality=kwargs.get("quality", 90))
+        if isinstance(value, np.ndarray) else value
+        for key, value in kwargs.items()
+    }
+    response = requests.post(url, json=payload, timeout=(3, 20))
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise ValueError("Expected a JSON object from the model server")
     return result

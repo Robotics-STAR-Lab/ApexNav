@@ -14,6 +14,8 @@
 #include <plan_env/map_ros.h>
 #include <path_searching/kino_astar.h>
 #include <trajectory_manager/optimizer.h>
+#include <algorithm>
+#include <cmath>
 
 using namespace Eigen;
 
@@ -27,6 +29,7 @@ void ExplorationManager::initialize(ros::NodeHandle& nh)
   sdf_map_.reset(new SDFMap2D);
   sdf_map_->initMap(nh);
   object_map2d_ = sdf_map_->object_map2d_;
+  last_over_depth_object_cloud_.reset(new pcl::PointCloud<pcl::PointXYZ>);
 
   // Initialize frontier map and path finder
   frontier_map2d_.reset(new FrontierMap2D(sdf_map_, nh));
@@ -140,11 +143,11 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
       }
 
       // Try cached over-depth objects as final option
-      static auto last_over_depth_object_cloud = object_map2d_->over_depth_object_cloud_;
+      auto& last_over_depth_object_cloud = last_over_depth_object_cloud_;
       if (!object_map2d_->over_depth_object_cloud_->points.empty())
         last_over_depth_object_cloud = object_map2d_->over_depth_object_cloud_;
 
-      if (!last_over_depth_object_cloud->points.empty() &&
+      if (last_over_depth_object_cloud && !last_over_depth_object_cloud->points.empty() &&
           searchObjectPathExtreme(
               pos, last_over_depth_object_cloud, ed_->next_pos_, ed_->next_best_path_)) {
         return SEARCH_EXTREME;
@@ -227,7 +230,8 @@ void ExplorationManager::hybridExplorePolicy(Vector2d cur_pos, vector<Vector2d> 
     for (auto sem_frontier : sem_frontiers) {
       double auto_max_to_mean_threshold =
           max(max_to_mean_threshold, ep_->max_to_mean_percentage_ * max_to_mean);
-      if (sem_frontier.semantic_value / mean < auto_max_to_mean_threshold)
+      if (sem_frontier.semantic_value / std::max(std::abs(mean), 1e-9) <
+          auto_max_to_mean_threshold)
         break;
       high_sem_frontiers.push_back(sem_frontier.position);
     }
@@ -343,10 +347,15 @@ void ExplorationManager::findTSPTourPolicy(Vector2d cur_pos, vector<Vector2d> fr
   vector<int> indices;
   computeATSPTour(cur_pos, filter_frontiers, indices);
   ed_->tsp_tour_.push_back(cur_pos);
-  for (auto idx : indices) ed_->tsp_tour_.push_back(filter_frontiers[idx]);
+  for (auto idx : indices) {
+    if (idx >= 0 && idx < static_cast<int>(filter_frontiers.size()))
+      ed_->tsp_tour_.push_back(filter_frontiers[idx]);
+  }
 
   if (!indices.empty()) {
     for (auto idx : indices) {
+      if (idx < 0 || idx >= static_cast<int>(filter_frontiers.size()))
+        continue;
       Vector2d next_bext_frontier = filter_frontiers[idx];
       if (searchFrontierPath(cur_pos, next_bext_frontier, next_best_pos, next_best_path))
         break;
@@ -415,6 +424,10 @@ void ExplorationManager::computeATSPTour(
   // Initialize ATSP par file
   // Create problem file
   ofstream file(ep_->tsp_dir_ + "/atsp_tour.atsp");
+  if (!file) {
+    ROS_ERROR("Cannot create ATSP problem file in %s", ep_->tsp_dir_.c_str());
+    return;
+  }
   file << "NAME : amtsp\n";
   file << "TYPE : ATSP\n";
   file << "DIMENSION : " + to_string(dimension) + "\n";
@@ -423,7 +436,9 @@ void ExplorationManager::computeATSPTour(
   file << "EDGE_WEIGHT_SECTION\n";
   for (int i = 0; i < dimension; ++i) {
     for (int j = 0; j < dimension; ++j) {
-      int int_cost = 100 * cost_mat(i, j);
+      int int_cost = 100000000;
+      if (std::isfinite(cost_mat(i, j)) && cost_mat(i, j) >= 0.0)
+        int_cost = static_cast<int>(std::min(cost_mat(i, j) * 100.0, 100000000.0));
       file << int_cost << " ";
     }
     file << "\n";
@@ -433,6 +448,10 @@ void ExplorationManager::computeATSPTour(
   // Create par file
   const int drone_num = 1;
   file.open(ep_->tsp_dir_ + "/atsp_tour.par");
+  if (!file) {
+    ROS_ERROR("Cannot create ATSP parameter file in %s", ep_->tsp_dir_.c_str());
+    return;
+  }
   file << "SPECIAL\n";
   file << "PROBLEM_FILE = " + ep_->tsp_dir_ + "/atsp_tour.atsp\n";
   file << "SALESMEN = " << to_string(drone_num) << "\n";
@@ -453,6 +472,10 @@ void ExplorationManager::computeATSPTour(
 
   // Read optimal tour from the tour section of result file
   ifstream res_file(ep_->tsp_dir_ + "/atsp_tour.tour");
+  if (!res_file) {
+    ROS_ERROR("Cannot open ATSP tour result file.");
+    return;
+  }
   string res;
   while (getline(res_file, res)) {
     // Go to tour section
@@ -463,12 +486,21 @@ void ExplorationManager::computeATSPTour(
   // Read path for ATSP formulation
   while (getline(res_file, res)) {
     // Read indices of frontiers in optimal tour
-    int id = stoi(res);
+    int id;
+    try {
+      id = stoi(res);
+    }
+    catch (const std::exception&) {
+      ROS_WARN("Ignoring malformed ATSP tour entry: %s", res.c_str());
+      continue;
+    }
     if (id == 1)  // Ignore the current state
       continue;
     if (id == -1)
       break;
-    indices.push_back(id - 2);  // Idx of solver-2 == Idx of frontier
+    const int frontier_idx = id - 2;  // Idx of solver-2 == Idx of frontier
+    if (frontier_idx >= 0 && frontier_idx < static_cast<int>(frontiers.size()))
+      indices.push_back(frontier_idx);
   }
 
   res_file.close();
@@ -482,6 +514,8 @@ void ExplorationManager::computeATSPTour(
 Vector2d ExplorationManager::findNearestObjectPoint(
     const Vector3d& start, const pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>& object_cloud)
 {
+  if (!object_cloud || object_cloud->points.empty())
+    return Vector2d(-1000.0, -1000.0);
   pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
   kdtree.setInputCloud(object_cloud);
   std::vector<int> pointIdxNKNSearch(1);
@@ -513,6 +547,9 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
     std::vector<Eigen::Vector2d> path = path_finder_->getPath();
     Vector2d tmp_pos(-1000.0, -1000.0);
 
+    if (path.empty())
+      return false;
+
     // Find valid position along the path (from end to start)
     for (int i = path.size() - 1; i >= 0; i--) {
       if (sdf_map_->getOccupancy(path[i]) != SDFMap2D::OCCUPIED &&
@@ -522,6 +559,9 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
         break;
       }
     }
+
+    if (tmp_pos.x() < -999.0 || tmp_pos.y() < -999.0)
+      return false;
 
     // Search path to the valid position
     path_finder_->reset();
@@ -542,6 +582,8 @@ bool ExplorationManager::searchObjectPath(const Vector3d& start,
     Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path)
 {
   const double max_search_time = 0.2;  // Maximum planning time per attempt
+  if (!object_cloud || object_cloud->points.empty())
+    return false;
   Vector2d start2d = Vector2d(start(0), start(1));
 
   // Find nearest accessible point in object cloud
@@ -621,6 +663,7 @@ void ExplorationManager::calcSemanticFrontierInfo(const vector<SemanticFrontier>
     std::cout << "No semantic frontiers available." << std::endl;
     max_to_mean = 1.0;  // Neutral ratio
     std_dev = 0.0;      // No variation
+    mean = 0.0;
     return;
   }
 
@@ -638,7 +681,7 @@ void ExplorationManager::calcSemanticFrontierInfo(const vector<SemanticFrontier>
   for (const auto& frontier : sem_frontiers)
     variance_sum += (frontier.semantic_value - mean) * (frontier.semantic_value - mean);
 
-  max_to_mean = max_value / mean;
+  max_to_mean = max_value / std::max(std::abs(mean), 1e-9);
   std_dev = std::sqrt(variance_sum / sem_frontiers.size());
 
   // Print summary statistics
@@ -674,8 +717,8 @@ bool ExplorationManager::planTrajectory(
   
   if (kinoastar_->has_path_) {
     kinoastar_->kinoastarFlatPathPub(kinoastar_->flat_trajs_);
-    gcopter_->minco_plan();
-    std::vector<Trajectory<7, 3>> final_trajes = gcopter_->final_trajes;
+    if (!gcopter_->minco_plan())
+      return false;
     gcopter_->mincoPathPub(gcopter_->final_trajes, gcopter_->final_singuls);
     return true;
   }

@@ -25,21 +25,20 @@ Author: Zager-Zhang
 
 # Standard library imports
 import argparse
-import os
-import signal
-import time
-from copy import deepcopy
+from collections import Counter
+from datetime import datetime
+import hashlib
+import json
 from pathlib import Path
+import os
+import time
 
 # Third-party library imports
 from hydra import initialize, compose
-import numpy as np
 import rospy
-from geometry_msgs.msg import PoseStamped
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from prettytable import PrettyTable
-from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Int32, Int32MultiArray, Float32MultiArray, Float64
+from std_msgs.msg import Int32MultiArray, Float32MultiArray
 import tqdm
 
 # Habitat-related imports
@@ -48,9 +47,10 @@ from habitat.config.default import patch_config
 from habitat.config.default_structured_configs import (
     CollisionsMeasurementConfig,
     FogOfWarConfig,
+    HabitatConfigPlugin,
+    register_hydra_plugin,
     TopDownMapMeasurementConfig,
 )
-from habitat.sims.habitat_simulator.actions import HabitatSimActions
 from habitat.utils.visualizations.utils import (
     images_to_video,
     observations_to_image,
@@ -61,100 +61,20 @@ from habitat.utils.visualizations.utils import (
 from plan_env.msg import MultipleMasksWithConfidence
 
 # Local project imports
-from basic_utils.failure_check.count_files import count_files_in_directory
-from basic_utils.failure_check.failure_check import check_failure, is_on_same_floor
+from basic_utils.failure_check.failure_check import check_failure
+from vlm.label_utils import normalize_objectnav_label
 from basic_utils.object_point_cloud_utils.object_point_cloud import (
     get_object_point_cloud,
 )
 from basic_utils.record_episode.read_record import read_record
+from basic_utils.record_episode.results import episode_key, Run, source_fingerprint
 from basic_utils.record_episode.write_record import write_record
-from habitat2ros import habitat_publisher
+from habitat2ros.planner_topics import PlannerTopics
 from llm.answer_reader.answer_reader import read_answer
-from params import HABITAT_STATE, ROS_STATE, ACTION, RESULT_TYPES
-from vlm.label_utils import normalize_objectnav_label
-from basic_utils.path_utils import WORKSPACE_ROOT
+from params import FINAL_RESULT, HABITAT_STATE, RESULT_TYPES
+from basic_utils.episode import execute, selected_indices, TASK_ACTIONS
 from vlm.utils.get_itm_message import get_itm_message_cosine
 from vlm.utils.get_object_utils import get_object
-
-
-def publish_int32(publisher, data):
-    msg = Int32()
-    msg.data = data
-    publisher.publish(msg)
-
-
-def publish_float64(publisher, data):
-    msg = Float64()
-    msg.data = data
-    publisher.publish(msg)
-
-
-def publish_int32_array(publisher, data_list):
-    msg = Int32MultiArray()
-    msg.data = data_list
-    publisher.publish(msg)
-
-
-def publish_float32_array(publisher, data_list):
-    msg = Float32MultiArray()
-    msg.data = data_list
-    publisher.publish(msg)
-
-
-def average_ms(total_ms, count):
-    if count <= 0:
-        return 0.0
-    return total_ms / count
-
-
-def format_latency_and_hz(total_ms, count):
-    avg_ms = average_ms(total_ms, count)
-    if avg_ms <= 0:
-        return "N/A"
-    return f"{avg_ms:.2f} ms ({1000.0 / avg_ms:.2f} Hz)"
-
-
-def signal_handler(sig, frame):
-    """Handle Ctrl+C signal for graceful shutdown"""
-    print("Ctrl+C detected! Shutting down...")
-    rospy.signal_shutdown("Manual shutdown")
-    os._exit(0)
-
-
-def transform_rgb_bgr(image):
-    """Convert RGB image to BGR format"""
-    return image[:, :, [2, 1, 0]]
-
-
-def publish_observations(event):
-    """Timer callback to publish habitat observations and trigger messages"""
-    global msg_observations, fusion_threshold
-    global ros_pub, trigger_pub, confidence_threshold_pub
-    tmp = deepcopy(msg_observations)
-    ros_pub.habitat_publish_ros_topic(tmp)
-    publish_float64(confidence_threshold_pub, fusion_threshold)
-    trigger = PoseStamped()
-    trigger_pub.publish(trigger)
-
-
-def ros_action_callback(msg):
-    global global_action
-    global_action = msg.data
-
-
-def ros_state_callback(msg):
-    global ros_state
-    ros_state = msg.data
-
-
-def ros_final_state_callback(msg):
-    global final_state
-    final_state = msg.data
-
-
-def ros_expl_result_callback(msg):
-    global expl_result
-    expl_result = msg.data
 
 
 def _parse_dataset_arg():
@@ -174,46 +94,13 @@ def _parse_dataset_arg():
     return args.dataset, unknown
 
 
-def _absolutize_habitat_paths(cfg: DictConfig) -> None:
-    def _to_workspace_path(path_value):
-        if not isinstance(path_value, str) or path_value == "":
-            return path_value
-        path = Path(path_value).expanduser()
-        if path.is_absolute():
-            return str(path)
-        return str((WORKSPACE_ROOT / path).resolve(strict=False))
-
-    with habitat.config.read_write(cfg):
-        if "data_path" in cfg.habitat.dataset:
-            cfg.habitat.dataset.data_path = _to_workspace_path(
-                cfg.habitat.dataset.data_path
-            )
-        for key in ("scenes_dir", "scene_dataset"):
-            if key in cfg.habitat.dataset:
-                cfg.habitat.dataset[key] = _to_workspace_path(cfg.habitat.dataset[key])
-            if key in cfg.habitat.simulator:
-                cfg.habitat.simulator[key] = _to_workspace_path(
-                    cfg.habitat.simulator[key]
-                )
-        if "scene" in cfg.habitat.simulator:
-            cfg.habitat.simulator.scene = _to_workspace_path(
-                cfg.habitat.simulator.scene
-            )
-
-
-def main(cfg: DictConfig) -> None:
-    global msg_observations, global_action, ros_state, fusion_threshold
-    global ros_pub, trigger_pub, obj_point_cloud_pub, confidence_threshold_pub
-    global final_state, expl_result
-
+def main(cfg: DictConfig, dataset_name: str) -> None:
     start_time = time.time()
 
-    final_state = 0
-    expl_result = 0
-    result_list = [0] * len(RESULT_TYPES)
+    outcomes = Counter()
 
     cfg = patch_config(cfg)
-    _absolutize_habitat_paths(cfg)
+
     # Extract configuration parameters
     video_output_path = cfg.video_output_path.format(split=cfg.habitat.dataset.split)
     need_video = cfg.need_video
@@ -234,31 +121,18 @@ def main(cfg: DictConfig) -> None:
     flag_once = env_num_once != -1  # Whether to run single test
 
     # Create directories if they don't exist
-    os.makedirs(os.path.dirname(llm_answer_path), exist_ok=True)
+    Path(llm_answer_path).parent.mkdir(parents=True, exist_ok=True)
     os.makedirs(video_output_path, exist_ok=True)
 
-    # Add top_down_map and collisions visualization
     with habitat.config.read_write(cfg):
-        cfg.habitat.task.measurements.update(
-            {
-                "top_down_map": TopDownMapMeasurementConfig(
-                    map_padding=3,
-                    map_resolution=256,
-                    draw_source=True,
-                    draw_border=True,
-                    draw_shortest_path=True,
-                    draw_view_points=True,
-                    draw_goal_positions=True,
-                    draw_goal_aabbs=False,
-                    fog_of_war=FogOfWarConfig(
-                        draw=True,
-                        visibility_dist=5.0,
-                        fov=79,
-                    ),
-                ),
-                "collisions": CollisionsMeasurementConfig(),
-            }
-        )
+        cfg.habitat.task.measurements["collisions"] = CollisionsMeasurementConfig()
+        if need_video:
+            cfg.habitat.task.measurements["top_down_map"] = TopDownMapMeasurementConfig(
+                map_padding=3, map_resolution=256, draw_source=True,
+                draw_border=True, draw_shortest_path=True, draw_view_points=True,
+                draw_goal_positions=True, draw_goal_aabbs=False,
+                fog_of_war=FogOfWarConfig(draw=True, visibility_dist=5.0, fov=79),
+            )
 
     env = habitat.Env(cfg)
     print("Environment creation successful")
@@ -273,73 +147,70 @@ def main(cfg: DictConfig) -> None:
         distance_to_goal_all,
         distance_to_goal_reward_all,
         last_time,
-        clip_client_total_ms,
-        clip_server_total_ms,
-        clip_model_total_ms,
-        yoloe_total_ms,
     ) = read_record(continue_path, flag_once)
 
-    if num_total >= number_of_episodes:
-        raise ValueError("Already finished all episodes.")
+    metrics_dir = Path(video_output_path) / "metrics"
+    if flag_once:
+        metrics_dir = metrics_dir / f"episode-{env_num_once}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+    # Old text-only checkpoints can still be resumed. The JSON run describes exactly
+    # the episodes for which individual records are available.
+    if (metrics_dir / "run.json").exists():
+        first = json.loads((metrics_dir / "run.json").read_text())["first"]
+    else:
+        first = num_total
+    indices = selected_indices(number_of_episodes, first, env_num_once)
+    run = Run(metrics_dir, {
+        "dataset": dataset_name, "split": cfg.habitat.dataset.split, "perception": "models",
+        "first": indices.start, "count": len(indices), "available": number_of_episodes,
+        "max_steps": int(max_episode_steps), "success_distance": float(success_distance),
+        "trace": False, "transport": "rospy",
+        "llm_sha256": (hashlib.sha256(Path(llm_answer_path).read_bytes()).hexdigest()
+                       if Path(llm_answer_path).is_file() else None),
+        "source_hash": source_fingerprint(Path(__file__).resolve().parent),
+        "config_hash": hashlib.sha256(OmegaConf.to_yaml(cfg, sort_keys=True).encode()).hexdigest(),
+    }, resume=True)
+    pbar = tqdm.tqdm(total=len(indices))
 
-    pbar = tqdm.tqdm(total=env.number_of_episodes)
-
-    env_count = num_total if not flag_once else env_num_once
-    while env_count:
-        pbar.update()
-        env.current_episode = next(env.episode_iterator)
-        env_count -= 1
-
-    # Initialize ROS publishers, subscribers, and timers
-    obj_point_cloud_pub = rospy.Publisher(
-        "habitat/object_point_cloud", PointCloud2, queue_size=10
-    )
-    ros_pub = habitat_publisher.ROSPublisher()
-    rospy.Subscriber("/habitat/plan_action", Int32, ros_action_callback, queue_size=10)
-    rospy.Subscriber("/ros/state", Int32, ros_state_callback, queue_size=10)
-    rospy.Subscriber("/ros/expl_state", Int32, ros_final_state_callback, queue_size=10)
-    rospy.Subscriber("/ros/expl_result", Int32, ros_expl_result_callback, queue_size=10)
-    state_pub = rospy.Publisher("/habitat/state", Int32, queue_size=10)
-    trigger_pub = rospy.Publisher("/move_base_simple/goal", PoseStamped, queue_size=10)
-    itm_score_pub = rospy.Publisher("/clip/cosine_score", Float64, queue_size=10)
-    confidence_threshold_pub = rospy.Publisher(
-        "/detector/confidence_threshold", Float64, queue_size=10
-    )
-    cld_with_score_pub = rospy.Publisher(
-        "/detector/clouds_with_scores", MultipleMasksWithConfidence, queue_size=10
-    )
+    sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor
+    topics = PlannerTopics(sensor.position[1])
     progress_pub = rospy.Publisher("/habitat/progress", Int32MultiArray, queue_size=10)
     record_pub = rospy.Publisher("/habitat/record", Float32MultiArray, queue_size=10)
 
-    for epi in range(number_of_episodes - num_total):
-        # Publish progress information
-        publish_int32_array(progress_pub, [num_total, number_of_episodes])
-
-        if flag_once:
-            while env_count:
-                env.current_episode = next(env.episode_iterator)
-                env_count -= 1
+    for index in indices:
+        key = episode_key(env.episodes[index])
+        if run.completed(index, key):
+            row = run.rows[-1]
+            outcomes[row["diagnosis"]] += 1
+            if index >= num_total:
+                num_total += 1
+                num_success += int(row["success"])
+                spl_all += row["spl"]
+                soft_spl_all += row["soft_spl"]
+                distance_to_goal_all += row["distance_to_goal"]
+            pbar.update()
+            continue
+        if not flag_once and index < num_total:
+            raise ValueError(f"Missing JSON checkpoint for completed episode {index}")
+        progress_pub.publish(Int32MultiArray(data=[index, number_of_episodes]))
+        # Set the exact episode. Advancing the iterator before reset selects the previous one.
+        env.current_episode = env.episodes[index]
+        print(f"Evaluating index {index}, episode {env.current_episode.episode_id}")
 
         # Initialize episode variables
         pass_object = 0.0
         near_object = 0.0
-        global_action = None
         cld_with_score_msg = MultipleMasksWithConfidence()
         count_steps = 0
-        episode_clip_calls = 0
-        episode_clip_client_total_ms = 0.0
-        episode_clip_server_total_ms = 0.0
-        episode_clip_model_total_ms = 0.0
-        episode_yoloe_calls = 0
-        episode_yoloe_total_ms = 0.0
 
         camera_pitch = 0.0
+        started = time.monotonic()
         observations = env.reset()
-        observations["camera_pitch"] = camera_pitch
-        msg_observations = deepcopy(observations)
-        del observations["camera_pitch"]
+        actions = []
+        inference = Counter()
+        msg_observations = {**observations, "camera_pitch": camera_pitch}
         label = env.current_episode.object_category
 
+        # Convert object category to coco name format
         label = normalize_objectnav_label(label, cfg.habitat.dataset.data_path)
 
         # Get LLM answer and fusion threshold for the target object
@@ -350,142 +221,71 @@ def main(cfg: DictConfig) -> None:
         # Initialize video frame collection
         vis_frames = []
         info = env.get_metrics()
+        initial_distance = min_distance = float(info["distance_to_goal"])
         if need_video:
             frame = observations_to_image(observations, info)
             info.pop("top_down_map")
             frame = overlay_frame(frame, info)
             vis_frames = [frame]
 
-        # Start publishing basic information and trigger messages
-        pub_timer = rospy.Timer(rospy.Duration(0.25), publish_observations)
-
-        print("Agent is waiting in the environment!!!")
-
-        # Wait for ROS system to be ready
-        rate = rospy.Rate(10)
-        ros_state = ROS_STATE.INIT
-        while ros_state == ROS_STATE.INIT or ros_state == ROS_STATE.WAIT_TRIGGER:
-            if ros_state == ROS_STATE.INIT:
-                print("Waiting for ROS to get odometry...")
-            elif ros_state == ROS_STATE.WAIT_TRIGGER:
-                print("Waiting for ROS trigger...")
-            rate.sleep()
-
-        # Stop timer publishing when starting action execution
-        pub_timer.shutdown()
-
-        print("Agent is ready to go!!!!")
-
-        rate = rospy.Rate(10)
-        while not rospy.is_shutdown() and not env.episode_over:
-            # Skip episode if target is not on the same floor
-            is_feasible = 0
-            for goal in env.current_episode.goals:
-                height = goal.position[1]
-                is_feasible += is_on_same_floor(
-                    height=height, episode=env.current_episode
-                )
-            if not is_feasible:
-                break
-
-            # Parse action from decision system
-            action = None
-            if global_action is not None:
-                if count_steps == max_episode_steps - 1:
-                    global_action = ACTION.STOP
-
-                if global_action == ACTION.MOVE_FORWARD:
-                    action = HabitatSimActions.move_forward
-                elif global_action == ACTION.TURN_LEFT:
-                    action = HabitatSimActions.turn_left
-                elif global_action == ACTION.TURN_RIGHT:
-                    action = HabitatSimActions.turn_right
-                elif global_action == ACTION.TURN_DOWN:
-                    action = HabitatSimActions.look_down
-                    camera_pitch = camera_pitch - np.pi / 6.0
-                elif global_action == ACTION.TURN_UP:
-                    action = HabitatSimActions.look_up
-                    camera_pitch = camera_pitch + np.pi / 6.0
-                elif global_action == ACTION.STOP:
-                    action = HabitatSimActions.stop
-
-                global_action = None
-
-            if action is None:
-                continue
-
+        action = topics.start(msg_observations, fusion_threshold)
+        while not env.episode_over:
             count_steps += 1
             print(f"\n--------------Step: {count_steps}--------------")
             print(f"Finding [{label}]; Action: {action};")
 
             # Notify ROS system that action execution is starting
-            publish_int32(state_pub, HABITAT_STATE.ACTION_EXEC)
+            topics.state.publish(HABITAT_STATE.ACTION_EXEC)
 
-            observations = env.step(action)
+            observations, camera_pitch = execute(env, action, camera_pitch, cfg.habitat.task.actions)
+            actions.append(TASK_ACTIONS[action])
+            min_distance = min(min_distance, float(env.get_metrics()["distance_to_goal"]))
+            if env.episode_over:
+                if need_video:
+                    info = env.get_metrics()
+                    frame = observations_to_image(observations, info)
+                    info.pop("top_down_map")
+                    vis_frames.append(overlay_frame(frame, info))
+                break
 
             # Calculate ITM cosine similarity score
-            cosine, clip_timing = get_itm_message_cosine(
+            cosine, timing = get_itm_message_cosine(
                 observations["rgb"], label, room, return_stats=True
             )
-            clip_client_ms = float(clip_timing.get("client_total_ms", 0.0) or 0.0)
-            clip_server_ms = float(clip_timing.get("server_total_ms", 0.0) or 0.0)
-            clip_model_ms = float(
-                clip_timing.get("model_inference_ms", 0.0) or 0.0
-            )
-
-            episode_clip_calls += 1
-            clip_client_total_ms += clip_client_ms
-            episode_clip_client_total_ms += clip_client_ms
-
-            if clip_server_ms > 0.0 or clip_model_ms > 0.0:
-                clip_server_total_ms += clip_server_ms
-                episode_clip_server_total_ms += clip_server_ms
-                clip_model_total_ms += clip_model_ms
-                episode_clip_model_total_ms += clip_model_ms
-
+            inference["clip_calls"] += 1
+            for field in ("client_total_ms", "server_total_ms", "model_inference_ms"):
+                inference["clip_" + field] += timing.get(field, 0.0)
             print(f"Target related room: {room}")
             print(f"ITM cosine similarity: {cosine:.3f}")
-            print(f"CLIP latency: {format_latency_and_hz(clip_client_ms, 1)}")
 
-            publish_float64(itm_score_pub, cosine)
+            topics.score.publish(float(cosine))
 
             # Detect objects in the current observation
-            (
-                observations["rgb"],
-                score_list,
-                object_masks_list,
-                label_list,
-                yoloe_stats,
-            ) = get_object(
-                label, observations["rgb"], detector_cfg, llm_answer, return_stats=True
+            frame_rgb, score_list, object_masks_list, label_list, timing = get_object(
+                label, observations["rgb"], detector_cfg, llm_answer,
+                return_stats=True, annotate=need_video,
             )
-            yoloe_latency_ms = float(yoloe_stats.get("yoloe_latency_ms", 0.0) or 0.0)
-            episode_yoloe_calls += 1
-            yoloe_total_ms += yoloe_latency_ms
-            episode_yoloe_total_ms += yoloe_latency_ms
-            print(f"YOLOE inference: {format_latency_and_hz(yoloe_latency_ms, 1)}")
+            inference["yoloe_calls"] += 1
+            inference["yoloe_total_ms"] += timing["yoloe_latency_ms"]
 
             # Publish habitat observations to ROS
-            observations["camera_pitch"] = camera_pitch
-            msg_observations = deepcopy(observations)
-            del observations["camera_pitch"]
-            ros_pub.habitat_publish_ros_topic(msg_observations)
+            msg_observations = {**observations, "camera_pitch": camera_pitch}
+            topics.sensors.habitat_publish_ros_topic(msg_observations)
 
-            # Generate and publish object point clouds
             obj_point_cloud_list = get_object_point_cloud(
-                cfg, observations, object_masks_list
+                cfg, msg_observations, object_masks_list
             )
 
             # Publish detection-related information
             cld_with_score_msg.point_clouds = obj_point_cloud_list
             cld_with_score_msg.confidence_scores = score_list
             cld_with_score_msg.label_indices = label_list
-            cld_with_score_pub.publish(cld_with_score_msg)
+            topics.clouds.publish(cld_with_score_msg)
 
             # Generate video frame
             info = env.get_metrics()
             if need_video:
-                frame = observations_to_image(observations, info)
+                frame = observations_to_image({**observations, "rgb": frame_rgb}, info)
                 info.pop("top_down_map")
                 frame = overlay_frame(frame, info)
                 vis_frames.append(frame)
@@ -496,11 +296,9 @@ def main(cfg: DictConfig) -> None:
                 pass_object = 1
 
             # Notify ROS system that action execution is complete
-            publish_int32(state_pub, HABITAT_STATE.ACTION_FINISH)
-            rate.sleep()
+            action = topics.next_action()
 
-        # Notify ROS system that current episode evaluation is complete
-        publish_int32(state_pub, HABITAT_STATE.EPISODE_FINISH)
+        final_state, expl_result = topics.finish()
 
         # Collect evaluation metrics
         info = env.get_metrics()
@@ -512,7 +310,9 @@ def main(cfg: DictConfig) -> None:
 
         # Check if agent got close to the target object
         if distance_to_goal <= success_distance:
-            near_object = 1
+            near_object = pass_object = 1
+        print(f"Completed episode {env.current_episode.episode_id} in {count_steps} steps, "
+              f"collisions={info['collisions']['count']}, success={success}, SPL={spl}")
 
         # Determine episode result
         if success == 1:
@@ -528,6 +328,27 @@ def main(cfg: DictConfig) -> None:
                 pass_object,
                 near_object,
             )
+
+        outcomes[result_text] += 1
+        if success:
+            reason = "success"
+        elif actions[-1] != "stop":
+            reason = "environment_limit"
+        elif final_state == FINAL_RESULT.NO_FRONTIER:
+            reason = "no_frontier"
+        elif final_state == FINAL_RESULT.STUCKING:
+            reason = "stuck"
+        else:
+            reason = "stop_outside_goal"
+        run.record(index, key, {
+            "episode_over": bool(env.episode_over), "steps": count_steps,
+            "seconds": time.monotonic() - started, "success": float(success), "spl": float(spl),
+            "soft_spl": float(soft_spl), "initial_distance": initial_distance,
+            "distance_to_goal": float(distance_to_goal), "min_distance": min_distance,
+            "collisions": int(info["collisions"]["count"]), "last_action": actions[-1],
+            "state": final_state, "result": expl_result, "end": reason,
+            "actions": actions, "diagnosis": result_text, "inference": dict(inference),
+        })
 
         # Update cumulative statistics
         num_total += 1
@@ -554,13 +375,6 @@ def main(cfg: DictConfig) -> None:
             )
         vis_frames.clear()
 
-        if episode_clip_calls > 0:
-            print(
-                "Episode VLM average: "
-                f"CLIP {format_latency_and_hz(episode_clip_client_total_ms, episode_clip_calls)} | "
-                f"YOLOE {format_latency_and_hz(episode_yoloe_total_ms, episode_yoloe_calls)}"
-            )
-
         # Display average performance metrics
         table1 = PrettyTable(["Metric", "Average"])
         table1.add_row(["Average Success", f"{num_success/num_total * 100:.2f}%"])
@@ -569,20 +383,22 @@ def main(cfg: DictConfig) -> None:
         table1.add_row(
             ["Average Distance to Goal", f"{distance_to_goal_all/num_total:.4f}"]
         )
+        for name in ("clip", "yoloe"):
+            calls = inference[name + "_calls"]
+            if calls:
+                total = inference["clip_client_total_ms" if name == "clip" else "yoloe_total_ms"]
+                table1.add_row([f"{name} ms/call (episode)", f"{total / calls:.2f}"])
         print(table1)
-        print(f"Episode {num_total} data written to {record_file_path}")
+        print(f"Episode {index} data written to {run.checkpoint(index)}")
+        pbar.update()
         print(f"Result: {result_text}")
 
         # Display total performance metrics
         table2 = PrettyTable(["Metric", "Total"])
         table2.add_row(["Total Success", f"{num_success}"])
-        table2.add_row(["Total SPL", f"{spl_all:.2f}"])
-        table2.add_row(["Total Soft SPL", f"{soft_spl_all:.2f}"])
+        table2.add_row(["Total SPL", f"{spl_all:.12f}"])
+        table2.add_row(["Total Soft SPL", f"{soft_spl_all:.12f}"])
         table2.add_row(["Total Distance to Goal", f"{distance_to_goal_all:.4f}"])
-        table2.add_row(["Total CLIP Client ms", f"{clip_client_total_ms:.4f}"])
-        table2.add_row(["Total CLIP Server ms", f"{clip_server_total_ms:.4f}"])
-        table2.add_row(["Total CLIP Model ms", f"{clip_model_total_ms:.4f}"])
-        table2.add_row(["Total YOLOE ms", f"{yoloe_total_ms:.4f}"])
 
         if flag_once:
             break
@@ -597,10 +413,6 @@ def main(cfg: DictConfig) -> None:
             num_total,
             time_spend,
             record_file_path,
-            clip_client_total_ms=clip_client_total_ms,
-            clip_server_total_ms=clip_server_total_ms,
-            clip_model_total_ms=clip_model_total_ms,
-            yoloe_total_ms=yoloe_total_ms,
         )
 
         # Write results to continue file
@@ -613,18 +425,7 @@ def main(cfg: DictConfig) -> None:
             num_total,
             time_spend,
             continue_path,
-            clip_client_total_ms=clip_client_total_ms,
-            clip_server_total_ms=clip_server_total_ms,
-            clip_model_total_ms=clip_model_total_ms,
-            yoloe_total_ms=yoloe_total_ms,
         )
-
-        # Count files in each result category folder
-        for i in range(len(RESULT_TYPES)):
-            folder = RESULT_TYPES[i]  # Get current category (folder name)
-            folder_path = os.path.join(video_output_path, folder)  # Build folder path
-            file_count = count_files_in_directory(folder_path)  # Count files in folder
-            result_list[i] = file_count
 
         # Publish comprehensive record data
         record_data = [
@@ -633,29 +434,26 @@ def main(cfg: DictConfig) -> None:
             soft_spl_all / num_total * 100,
             distance_to_goal_all / num_total,
         ]
-        record_data.extend(result_list)
-        publish_float32_array(record_pub, record_data)
+        record_data.extend(outcomes[reason] for reason in RESULT_TYPES)
+        record_pub.publish(Float32MultiArray(data=record_data))
 
-        pbar.update()
-        env.current_episode = next(env.episode_iterator)
-        rospy.sleep(0.1)  # wait a moment
 
+    run.summary()
     env.close()
     pbar.close()
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, signal_handler)
     rospy.init_node("habitat_eval_node", anonymous=True)
 
     try:
         dataset, overrides = _parse_dataset_arg()
         cfg_name = f"habitat_eval_{dataset}"
         # Compose the chosen config and pass through extra Hydra overrides
+        register_hydra_plugin(HabitatConfigPlugin)
         with initialize(version_base=None, config_path="config"):
             cfg = compose(config_name=cfg_name, overrides=overrides)
-        main(cfg)
+        main(cfg, dataset)
     except Exception as e:
-        print(f"Unexpected error occurred: {e}")
-        rospy.signal_shutdown("Shutdown due to error")
-        os._exit(1)
+        rospy.signal_shutdown(f"Evaluation failed: {e}")
+        raise
