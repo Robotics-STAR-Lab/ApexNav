@@ -23,7 +23,7 @@ public:
   ~ValueMap(){};
 
   void updateValueMap(const Vector2d& sensor_pos, const double& sensor_yaw,
-      const vector<Vector2i>& free_grids, const double& itm_score);
+      const vector<Vector2i>& free_grids, const double& itm_score, double hfov);
   double getValue(const Vector2d& pos);
   double getValue(const Vector2i& idx);
   double getConfidence(const Vector2d& pos);
@@ -31,8 +31,7 @@ public:
 
 private:
   double getFovConfidence(
-      const Vector2d& sensor_pos, const double& sensor_yaw, const Vector2d& pt_pos);
-  double normalizeAngle(double angle);
+      const Vector2d& sensor_pos, const double& sensor_yaw, const Vector2d& pt_pos, double hfov);
 
   vector<double> value_buffer_;  // Grid-based semantic value storage
   vector<double> confidence_buffer_;  // Grid-based confidence storage for weighted fusion
@@ -41,15 +40,10 @@ private:
   SDFMap2D* sdf_map_;
 };
 
-inline double ValueMap::normalizeAngle(double angle)
-{
-  while (angle > M_PI) angle -= 2.0 * M_PI;
-  while (angle < -M_PI) angle += 2.0 * M_PI;
-  return angle;
-}
-
 inline double ValueMap::getConfidence(const Vector2d& pos)
 {
+  if (!sdf_map_->isInMap(pos))
+    return 0.0;
   Vector2i idx;
   sdf_map_->posToIndex(pos, idx);
   return getConfidence(idx);
@@ -57,12 +51,16 @@ inline double ValueMap::getConfidence(const Vector2d& pos)
 
 inline double ValueMap::getConfidence(const Vector2i& idx)
 {
+  if (!sdf_map_->isInMap(idx))
+    return 0.0;
   int adr = sdf_map_->toAddress(idx);
   return confidence_buffer_[adr];
 }
 
 inline double ValueMap::getValue(const Vector2d& pos)
 {
+  if (!sdf_map_->isInMap(pos))
+    return 0.0;
   Vector2i idx;
   sdf_map_->posToIndex(pos, idx);
   return getValue(idx);
@@ -70,6 +68,8 @@ inline double ValueMap::getValue(const Vector2d& pos)
 
 inline double ValueMap::getValue(const Vector2i& idx)
 {
+  if (!sdf_map_->isInMap(idx))
+    return 0.0;
   int adr = sdf_map_->toAddress(idx);
   return value_buffer_[adr];
 }

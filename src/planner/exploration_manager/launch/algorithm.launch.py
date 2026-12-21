@@ -16,7 +16,6 @@ def generate_launch_description():
     # Get package directories
     exploration_manager_share = get_package_share_directory('exploration_manager')
     trajectory_manager_share = get_package_share_directory('trajectory_manager')
-    lkh_mtsp_solver_share = get_package_share_directory('lkh_mtsp_solver')
 
     # Declare launch arguments
     map_size_x_arg = DeclareLaunchArgument('map_size_x_', default_value='80.0')
@@ -27,7 +26,8 @@ def generate_launch_description():
     cx_arg = DeclareLaunchArgument('cx_', default_value='320.0')
     cy_arg = DeclareLaunchArgument('cy_', default_value='240.0')
     fx_arg = DeclareLaunchArgument('fx_', default_value='388.1910413097385')
-    fy_arg = DeclareLaunchArgument('fy_', default_value='422.0475153598262')
+    fy_arg = DeclareLaunchArgument('fy_', default_value=LaunchConfiguration('fx_'))
+    synchronous_arg = DeclareLaunchArgument('synchronous_steps', default_value='false')
     is_real_world_arg = DeclareLaunchArgument('is_real_world_', default_value='false')
 
     # Load trajectory planning parameters
@@ -50,6 +50,7 @@ def generate_launch_description():
             {
                 # FSM mode selection
                 'is_real_world': LaunchConfiguration('is_real_world_'),
+                'synchronous_steps': LaunchConfiguration('synchronous_steps'),
 
                 # Mapping - SDF Map (C++ uses dots)
                 'sdf_map.ray_mode': 0,
@@ -72,7 +73,9 @@ def generate_launch_description():
                 'map_ros/cy': LaunchConfiguration('cy_'),
                 'map_ros/fx': LaunchConfiguration('fx_'),
                 'map_ros/fy': LaunchConfiguration('fy_'),
-                'map_ros/depth_filter_maxdist': 4.99,
+                # Decode normalized sensor values over the full 5 m range.
+                # The SDF ray limit is separately kept below max range.
+                'map_ros/depth_filter_maxdist': 5.0,
                 'map_ros/depth_filter_mindist': 0.0,
                 'map_ros/depth_filter_margin': 2,
                 'map_ros/filter_min_height': 0.28,
@@ -87,7 +90,6 @@ def generate_launch_description():
                 'exploration/sigma_threshold': 0.015,
                 'exploration/max_to_mean_threshold': 1.10,
                 'exploration/max_to_mean_percentage': 0.90,
-                'exploration/tsp_dir': os.path.join(lkh_mtsp_solver_share, 'resource'),
 
                 # Frontier (C++ uses dots)
                 'frontier.cluster_min': 2,
@@ -125,9 +127,6 @@ def generate_launch_description():
         executable='tsp_node',
         name='tsp_solver',
         output='log',
-        parameters=[{
-            'exploration/tsp_dir': os.path.join(lkh_mtsp_solver_share, 'resource'),
-        }]
     )
 
     return LaunchDescription([
@@ -142,6 +141,7 @@ def generate_launch_description():
         fx_arg,
         fy_arg,
         is_real_world_arg,
+        synchronous_arg,
         # Nodes
         exploration_node,
         tsp_solver_node,

@@ -12,6 +12,7 @@
 
 // Internal mapping components
 #include <plan_env/sdf_map2d.h>
+#include <plan_env/object_evidence.h>
 #include <plan_env/raycast2d.h>
 
 // PCL for point cloud processing
@@ -105,9 +106,15 @@ public:
   ObjectMap2D(SDFMap2D* sdf_map, rclcpp::Node::SharedPtr node);
   ~ObjectMap2D() = default;
 
+  struct Candidate {
+    int cluster;
+    pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> cloud;
+  };
+  enum class Selection { Confident, Possible, AnyTarget };
+  vector<Candidate> candidates(Selection selection);
   int searchSingleObjectCluster(const DetectedObject& detected_object);
   void inputObservationObjectsCloud(
-      const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> observation_clouds,
+      const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>>& observation_clouds,
       const double& itm_score);
   void setConfidenceThreshold(double val);
 
@@ -213,6 +220,8 @@ inline bool ObjectMap2D::isSatisfyObject(const Eigen::Vector2d& pos)
 
 inline bool ObjectMap2D::isObjectClustered(const int& adr)
 {
+  if (adr < 0 || adr >= static_cast<int>(object_indexs_.size()))
+    return false;
   if (object_indexs_[adr] == -1)
     return false;
   return true;
@@ -330,6 +339,8 @@ inline bool ObjectMap2D::inMap(const Eigen::Vector2i& idx)
 
 inline int ObjectMap2D::getObjectGrid(const int& adr)
 {
+  if (adr < 0 || adr >= static_cast<int>(object_buffer_.size()))
+    return -1;
   return int(object_buffer_[adr]);
 }
 
@@ -350,7 +361,7 @@ inline int ObjectMap2D::getObjectGrid(const Eigen::Vector2d& pos)
 inline Eigen::Vector4d ObjectMap2D::getColor(const double& h, double alpha)
 {
   double h1 = h;
-  if (h1 < 0.0 || h1 > 1.0) {
+  if (!std::isfinite(h1) || h1 < 0.0 || h1 > 1.0) {
     std::cout << "h out of range" << std::endl;
     h1 = 0.0;
   }
@@ -384,7 +395,7 @@ inline Eigen::Vector4d ObjectMap2D::getColor(const double& h, double alpha)
     color1 = Eigen::Vector4d(0, 1, 0, 1);
     color2 = Eigen::Vector4d(1, 1, 0, 1);
   }
-  else if (h1 >= 5.0 / 6 && h1 <= 1.0 + 1e-4) {
+  else {
     lambda = (h1 - 5.0 / 6) * 6;
     color1 = Eigen::Vector4d(1, 1, 0, 1);
     color2 = Eigen::Vector4d(1, 0, 0, 1);
@@ -398,13 +409,15 @@ inline Eigen::Vector4d ObjectMap2D::getColor(const double& h, double alpha)
 
 inline void ObjectMap2D::publishObjectClouds()
 {
+  if (!object_cloud_pub_->get_subscription_count()) return;
   // Create colored point cloud container
   pcl::PointCloud<pcl::PointXYZRGB>::Ptr combined_colored_cloud(
       new pcl::PointCloud<pcl::PointXYZRGB>);
 
   // Process each detected object
   for (const auto& object : objects_) {
-    if (object.best_label_ == -1)
+    if (object.best_label_ < 0 || object.best_label_ >= static_cast<int>(object.clouds_.size()) ||
+        !object.clouds_[object.best_label_])
       continue;  // Skip objects without valid classification
 
     // Get the best-confidence point cloud for this object

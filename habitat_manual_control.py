@@ -22,8 +22,6 @@ Author: Zager-Zhang
 
 # Standard library imports
 import argparse
-import gzip
-import json
 import os
 import signal
 from copy import deepcopy
@@ -56,13 +54,13 @@ from plan_env.msg import MultipleMasksWithConfidence
 
 # Local project imports
 from habitat2ros.habitat_publisher import ROSPublisherNonNode
+from basic_utils.dataset_labels import load_category_aliases, normalize_category
 from vlm.utils.get_object_utils import get_object
 from vlm.utils.get_itm_message import get_itm_message_cosine
 from llm.answer_reader.answer_reader import read_answer
 from basic_utils.object_point_cloud_utils.object_point_cloud import (
     get_object_point_cloud,
 )
-from vlm.Labels import MP3D_ID_TO_NAME
 
 
 FORWARD_KEY = "w"
@@ -162,15 +160,9 @@ def _parse_dataset_arg():
 
 
 def main(cfg: DictConfig, node: HabitatManualNode) -> None:
-    with gzip.open(
-        "data/datasets/objectnav/mp3d/v1/val/val.json.gz", "rt", encoding="utf-8"
-    ) as f:
-        val_data = json.load(f)
-    category_to_coco = val_data.get("category_to_mp3d_category_id", {})
-    id_to_name = {
-        category_to_coco[cat]: MP3D_ID_TO_NAME[idx]
-        for idx, cat in enumerate(category_to_coco)
-    }
+    category_aliases = load_category_aliases(
+        "data/datasets/objectnav/mp3d/v1/val/val.json.gz"
+    )
 
     score_list = []
     object_masks_list = []
@@ -239,9 +231,7 @@ def main(cfg: DictConfig, node: HabitatManualNode) -> None:
 
     label = env.current_episode.object_category
 
-    if label in category_to_coco:
-        coco_id = category_to_coco[label]
-        label = id_to_name.get(coco_id, label)
+    label = normalize_category(label, category_aliases)
 
     llm_answer, room, node.fusion_threshold = read_answer(
         llm_answer_path, llm_response_path, label, llm_client

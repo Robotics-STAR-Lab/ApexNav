@@ -118,7 +118,7 @@ class RealWorldNode(Node):
         llm_cfg = self.config.llm
         self.llm_answer_path = llm_cfg.llm_answer_path
         self.llm_response_path = llm_cfg.llm_response_path
-        self.llm_client = llm_cfg.llm_client.llm_client
+        self.llm_client = llm_cfg.llm_client
 
         # Label will be provided via ROS topic `/detector/label` (std_msgs/String)
         # Initialize empty/defaults; actual values will be set in `label_callback`.

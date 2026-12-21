@@ -16,7 +16,6 @@ def generate_launch_description():
     # Get package directories
     exploration_manager_share = get_package_share_directory('exploration_manager')
     trajectory_manager_share = get_package_share_directory('trajectory_manager')
-    lkh_mtsp_solver_share = get_package_share_directory('lkh_mtsp_solver')
 
     # Declare launch arguments
     map_size_x_arg = DeclareLaunchArgument('map_size_x_', default_value='80.0')
@@ -93,7 +92,6 @@ def generate_launch_description():
                 'exploration/sigma_threshold': 0.015,
                 'exploration/max_to_mean_threshold': 1.10,
                 'exploration/max_to_mean_percentage': 0.90,
-                'exploration/tsp_dir': os.path.join(lkh_mtsp_solver_share, 'resource'),
 
                 # Frontier
                 'frontier.cluster_min': 5,
@@ -131,9 +129,6 @@ def generate_launch_description():
         executable='tsp_node',
         name='tsp_solver',
         output='log',
-        parameters=[{
-            'exploration/tsp_dir': os.path.join(lkh_mtsp_solver_share, 'resource'),
-        }]
     )
 
     return LaunchDescription([

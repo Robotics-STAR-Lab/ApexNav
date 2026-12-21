@@ -139,6 +139,7 @@ private:
   /* Trajectory execution status */
   // Trajectory state is tracked in fd_->static_state_
   int replan_fail_count_ = 0;
+  std::chrono::steady_clock::time_point last_odom_time_{};
 
   /* Exploration Planner */
   TrajPlannerResult callTrajectoryPlanner();

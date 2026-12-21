@@ -23,15 +23,22 @@ ValueMap::ValueMap(SDFMap2D* sdf_map, rclcpp::Node::SharedPtr node)
 }
 
 void ValueMap::updateValueMap(const Vector2d& sensor_pos, const double& sensor_yaw,
-    const vector<Vector2i>& free_grids, const double& itm_score)
+    const vector<Vector2i>& free_grids, const double& itm_score, double hfov)
 {
+  if (!std::isfinite(itm_score) || !std::isfinite(sensor_yaw) || !sensor_pos.allFinite() ||
+      !std::isfinite(hfov) || hfov <= 0.0 || hfov > M_PI)
+    return;
   for (const auto& grid : free_grids) {
+    if (!sdf_map_->isInMap(grid))
+      continue;
     Vector2d pos;
     sdf_map_->indexToPos(grid, pos);
     int adr = sdf_map_->toAddress(grid);
 
     // Calculate FOV-based confidence for current observation
-    double now_confidence = getFovConfidence(sensor_pos, sensor_yaw, pos);
+    double now_confidence = getFovConfidence(sensor_pos, sensor_yaw, pos, hfov);
+    if (now_confidence <= 1e-12)
+      continue;
     double now_value = itm_score;
 
     // Retrieve existing confidence and value
@@ -48,21 +55,16 @@ void ValueMap::updateValueMap(const Vector2d& sensor_pos, const double& sensor_y
 }
 
 double ValueMap::getFovConfidence(
-    const Vector2d& sensor_pos, const double& sensor_yaw, const Vector2d& pt_pos)
+    const Vector2d& sensor_pos, const double& sensor_yaw, const Vector2d& pt_pos, double hfov)
 {
   // Calculate relative position vector from sensor to target point
   Vector2d rel_pos = pt_pos - sensor_pos;
   double angle_to_point = atan2(rel_pos(1), rel_pos(0));
 
-  // Normalize angles to [-π, π] range for consistent angular arithmetic
-  double normalized_sensor_yaw = normalizeAngle(sensor_yaw);
-  double normalized_angle_to_point = normalizeAngle(angle_to_point);
-  double relative_angle = normalizeAngle(normalized_angle_to_point - normalized_sensor_yaw);
-
-  // Apply cosine-squared FOV confidence model
-  // FOV angle: 79° total field of view (typical RGB camera)
-  double fov_angle = 79.0 * M_PI / 180.0;
-  double value = std::cos(relative_angle / (fov_angle / 2) * (M_PI / 2));
+  const double relative_angle = std::remainder(angle_to_point - sensor_yaw, 2 * M_PI);
+  if (std::abs(relative_angle) >= hfov / 2)
+    return 0.0;
+  const double value = std::cos(relative_angle * M_PI / hfov);
   return value * value;  // Square for stronger center weighting
 }
 

@@ -10,11 +10,12 @@
 
 #include <exploration_manager/exploration_manager.h>
 #include <exploration_manager/exploration_data.h>
-#include <lkh_mtsp_solver/srv/solve_mtsp.hpp>
 #include <plan_env/map_ros.h>
 #include <path_searching/kino_astar.h>
 #include <trajectory_manager/optimizer.h>
+#include <chrono>
 #include <cmath>
+#include <utility>
 
 using namespace Eigen;
 
@@ -53,15 +54,11 @@ void ExplorationManager::initialize(rclcpp::Node::SharedPtr node)
   if (!node_->has_parameter("exploration/max_to_mean_percentage")) {
     node_->declare_parameter("exploration/max_to_mean_percentage", 0.95);
   }
-  if (!node_->has_parameter("exploration/tsp_dir")) {
-    node_->declare_parameter("exploration/tsp_dir", std::string("null"));
-  }
 
   ep_->policy_mode_ = node_->get_parameter("exploration/policy").as_int();
   ep_->sigma_threshold_ = node_->get_parameter("exploration/sigma_threshold").as_double();
   ep_->max_to_mean_threshold_ = node_->get_parameter("exploration/max_to_mean_threshold").as_double();
   ep_->max_to_mean_percentage_ = node_->get_parameter("exploration/max_to_mean_percentage").as_double();
-  ep_->tsp_dir_ = node_->get_parameter("exploration/tsp_dir").as_string();
 
   // Get map parameters for ray casting initialization
   double resolution = sdf_map_->getResolution();
@@ -72,17 +69,16 @@ void ExplorationManager::initialize(rclcpp::Node::SharedPtr node)
   ray_caster2d_.reset(new RayCaster2D);
   ray_caster2d_->setParams(resolution, origin);
   tsp_cb_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-  tsp_client_ = node_->create_client<lkh_mtsp_solver::srv::SolveMTSP>(
-      "/solve_tsp", rmw_qos_profile_services_default, tsp_cb_group_);
+  tsp_client_ = node_->create_client<lkh_mtsp_solver::srv::SolveTour>(
+      "solve_tour", rclcpp::ServicesQoS(), tsp_cb_group_);
 
   // Initialize KinoAstar and GCopter for real-world trajectory planning
-  kinoastar_.reset(new KinoAstar(node_, sdf_map_));
-  kinoastar_->init();
-
-  Config gcopter_config(node_);
-  gcopter_.reset(new Gcopter(gcopter_config, node_, sdf_map_, kinoastar_));
-
-  RCLCPP_INFO(node_->get_logger(), "[ExplorationManager] KinoAstar and GCopter initialized for real-world mode");
+  if (node_->get_parameter_or("is_real_world", false)) {
+    kinoastar_.reset(new KinoAstar(node_, sdf_map_));
+    kinoastar_->init();
+    Config gcopter_config(node_);
+    gcopter_.reset(new Gcopter(gcopter_config, node_, sdf_map_, kinoastar_));
+  }
 }
 
 int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw)
@@ -94,19 +90,20 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
   // Clear previous planning results
   ed_->tsp_tour_.clear();
   ed_->next_best_path_.clear();
-  vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> object_clouds;
-  sdf_map_->object_map2d_->getTopConfidenceObjectCloud(object_clouds);
-
-  // ==================== Navigation Mode: High-Confidence Objects ====================
-  if (!object_clouds.empty()) {
-    RCLCPP_WARN(node_->get_logger(), "[Navigation Mode] Get object_cloud num = %ld", object_clouds.size());
-
-    // Try to find path to each detected object in order of confidence
-    for (auto object_cloud : object_clouds) {
-      if (searchObjectPath(pos, object_cloud, ed_->next_pos_, ed_->next_best_path_))
-        return SEARCH_BEST_OBJECT;
-    }
-  }
+  ed_->target_cluster_ = -1;
+  using Selection = ObjectMap2D::Selection;
+  // Keep the selected cluster and path together, including fallback searches.
+  const auto approach = [&](const ObjectMap2D::Candidate& candidate, bool extreme) {
+    const bool found = extreme ?
+        searchObjectPathExtreme(pos, candidate.cloud, ed_->next_pos_, ed_->next_best_path_) :
+        searchObjectPath(pos, candidate.cloud, ed_->next_pos_, ed_->next_best_path_);
+    if (found)
+      ed_->target_cluster_ = candidate.cluster;
+    return found;
+  };
+  for (const auto& target : object_map2d_->candidates(Selection::Confident))
+    if (approach(target, false))
+      return SEARCH_BEST_OBJECT;
 
   // ==================== Navigation Mode: Over-Depth Objects ====================
   if (!object_map2d_->over_depth_object_cloud_->points.empty()) {
@@ -117,12 +114,6 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
   }
 
   // ==================== Exploration Mode: Frontier-Based Planning ====================
-  sdf_map_->object_map2d_->getTopConfidenceObjectCloud(object_clouds, false);
-  pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> top_object_cloud(
-      new pcl::PointCloud<pcl::PointXYZ>);
-  if (object_clouds.size() >= 1)
-    top_object_cloud = object_clouds[0];
-
   // Apply selected exploration policy to choose next frontier
   Eigen::Vector2d next_best_pos;
   std::vector<Eigen::Vector2d> next_best_path;
@@ -132,42 +123,25 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
   if (next_best_path.empty()) {
     RCLCPP_WARN(node_->get_logger(), "Maybe no passable frontier.");
 
-    // Try suspicious objects as backup
-    if (!top_object_cloud->points.empty() &&
-        searchObjectPath(pos, top_object_cloud, ed_->next_pos_, ed_->next_best_path_))
+    // Only allocate lower-confidence clouds if ordinary exploration failed.
+    const auto possible = object_map2d_->candidates(Selection::Possible);
+    if (!possible.empty() && approach(possible.front(), false))
       return SEARCH_SUSPICIOUS_OBJECT;
-    else
-      // Try dormant frontiers as last resort
-      chooseExplorationPolicy(
-          pos2d, ed_->dormant_frontier_averages_, next_best_pos, next_best_path);
+    chooseExplorationPolicy(
+        pos2d, ed_->dormant_frontier_averages_, next_best_pos, next_best_path);
 
     // Extreme search mode when all normal options fail
     if (next_best_path.empty()) {
-      RCLCPP_ERROR(node_->get_logger(), "search exterme case!!!");
-
-      // Try extreme object search with relaxed constraints
-      for (auto object_cloud : object_clouds) {
-        if (!object_cloud->points.empty() &&
-            searchObjectPathExtreme(pos, object_cloud, ed_->next_pos_, ed_->next_best_path_))
+      // Try each target once with relaxed path constraints. Merging clusters
+      // would lose the identity needed to confirm arrival.
+      for (const auto& candidate : object_map2d_->candidates(Selection::AnyTarget))
+        if (approach(candidate, true))
           return SEARCH_EXTREME;
-      }
 
-      // Include lower confidence objects in extreme search
-      sdf_map_->object_map2d_->getTopConfidenceObjectCloud(object_clouds, false, true);
-      for (auto object_cloud : object_clouds) {
-        if (!object_cloud->points.empty() &&
-            searchObjectPathExtreme(pos, object_cloud, ed_->next_pos_, ed_->next_best_path_))
-          return SEARCH_EXTREME;
-      }
-
-      // Try cached over-depth objects as final option
-      static auto last_over_depth_object_cloud = object_map2d_->over_depth_object_cloud_;
-      if (!object_map2d_->over_depth_object_cloud_->points.empty())
-        last_over_depth_object_cloud = object_map2d_->over_depth_object_cloud_;
-
-      if (!last_over_depth_object_cloud->points.empty() &&
-          searchObjectPathExtreme(
-              pos, last_over_depth_object_cloud, ed_->next_pos_, ed_->next_best_path_)) {
+      // MapROS owns the bounded lifetime of far observations.
+      const auto& far_cloud = object_map2d_->over_depth_object_cloud_;
+      if (!far_cloud->empty() &&
+          searchObjectPathExtreme(pos, far_cloud, ed_->next_pos_, ed_->next_best_path_)) {
         return SEARCH_EXTREME;
       }
     }
@@ -217,10 +191,19 @@ void ExplorationManager::chooseExplorationPolicy(Vector2d cur_pos, vector<Vector
       hybridExplorePolicy(cur_pos, frontiers, next_best_pos, next_best_path);
       break;
 
-    case ExplorationParam::TSP_DIST:
+    case ExplorationParam::TSP_DIST: {
       RCLCPP_WARN(node_->get_logger(), "[Exploration Mode] Working on TSP Distance Mode");
-      findTSPTourPolicy(cur_pos, frontiers, next_best_pos, next_best_path);
+      vector<SemanticFrontier> reachable;
+      for (const auto& point : frontiers) {
+        SemanticFrontier route{};
+        if (!searchFrontierPath(cur_pos, point, route.position, route.path))
+          continue;
+        route.path_length = Astar2D::pathLength(route.path);
+        reachable.push_back(std::move(route));
+      }
+      findTSPTourPolicy(cur_pos, std::move(reachable), next_best_pos, next_best_path);
       break;
+    }
 
     default:
       RCLCPP_WARN(node_->get_logger(), "[Exploration Mode] Unknown Mode");
@@ -242,23 +225,26 @@ void ExplorationManager::hybridExplorePolicy(Vector2d cur_pos, vector<Vector2d> 
   calcSemanticFrontierInfo(sem_frontiers, std_dev, max_to_mean, mean);
 
   // Decide between exploitation and exploration based on semantic statistics
-  if (std_dev > std_dev_threshold && max_to_mean > max_to_mean_threshold) {
+  if (mean > 1e-9 && std_dev > std_dev_threshold && max_to_mean > max_to_mean_threshold) {
     RCLCPP_WARN(node_->get_logger(), "Exploit the semantic value (TSP)!!");
-    vector<Vector2d> high_sem_frontiers;
+    vector<SemanticFrontier> high_sem_frontiers;
 
     // Select high-value frontiers for TSP optimization
-    for (auto sem_frontier : sem_frontiers) {
+    for (auto& sem_frontier : sem_frontiers) {
       double auto_max_to_mean_threshold =
           std::max(max_to_mean_threshold, ep_->max_to_mean_percentage_ * max_to_mean);
       if (sem_frontier.semantic_value / mean < auto_max_to_mean_threshold)
         break;
-      high_sem_frontiers.push_back(sem_frontier.position);
+      high_sem_frontiers.push_back(std::move(sem_frontier));
     }
-    findTSPTourPolicy(cur_pos, high_sem_frontiers, next_best_pos, next_best_path);
+    findTSPTourPolicy(cur_pos, std::move(high_sem_frontiers), next_best_pos, next_best_path);
   }
   else {
-    RCLCPP_WARN(node_->get_logger(), "Explore the environment (Closest)!!");
-    findClosestFrontierPolicy(cur_pos, frontiers, next_best_pos, next_best_path);
+    // Each reachable frontier already has an A* path for this observation.
+    const auto closest = std::min_element(sem_frontiers.begin(), sem_frontiers.end(),
+        [](const auto& a, const auto& b) { return a.path_length < b.path_length; });
+    next_best_pos = closest->position;
+    next_best_path = std::move(closest->path);
   }
 }
 
@@ -286,7 +272,7 @@ void ExplorationManager::findHighestSemanticsFrontierPolicy(Vector2d cur_pos,
   // Sort by semantic value (descending), then by distance (ascending)
   auto compareFrontiers = [&cur_pos](
                               const pair<Vector2d, double>& a, const pair<Vector2d, double>& b) {
-    if (fabs(a.second - b.second) > 1e-5) {
+    if (a.second != b.second) {
       return a.second > b.second;  // Higher semantic value first
     }
     else {
@@ -351,69 +337,42 @@ void ExplorationManager::findClosestFrontierPolicy(Vector2d cur_pos, vector<Vect
   }
 }
 
-void ExplorationManager::findTSPTourPolicy(Vector2d cur_pos, vector<Vector2d> frontiers,
+void ExplorationManager::findTSPTourPolicy(const Vector2d& cur_pos, vector<SemanticFrontier> routes,
     Vector2d& next_best_pos, vector<Vector2d>& next_best_path)
 {
   next_best_path.clear();
-  vector<Vector2d> filter_frontiers;
-  for (auto frontier : frontiers) {
-    Vector2d tmp_pos;
-    vector<Vector2d> tmp_path;
-    if (searchFrontierPath(cur_pos, frontier, tmp_pos, tmp_path))
-      filter_frontiers.push_back(frontier);
-  }
+  if (routes.empty())
+    return;
 
   vector<int> indices;
-  computeATSPTour(cur_pos, filter_frontiers, indices);
+  computeATSPTour(routes, indices);
+  if (indices.empty()) {
+    // Keep the existing fallback when the tour service is unavailable.
+    const auto closest = std::min_element(routes.begin(), routes.end(),
+        [](const auto& a, const auto& b) { return a.path_length < b.path_length; });
+    indices.push_back(static_cast<int>(closest - routes.begin()));
+  }
   ed_->tsp_tour_.push_back(cur_pos);
-  for (auto idx : indices) ed_->tsp_tour_.push_back(filter_frontiers[idx]);
-
-  if (!indices.empty()) {
-    for (auto idx : indices) {
-      Vector2d next_bext_frontier = filter_frontiers[idx];
-      if (searchFrontierPath(cur_pos, next_bext_frontier, next_best_pos, next_best_path))
-        break;
+  for (const auto idx : indices) {
+    if (idx < 0 || static_cast<size_t>(idx) >= routes.size())
+      continue;
+    ed_->tsp_tour_.push_back(routes[idx].position);
+    if (next_best_path.empty()) {
+      next_best_pos = routes[idx].position;
+      next_best_path = std::move(routes[idx].path);
     }
   }
 }
 
 double ExplorationManager::computePathCost(const Vector2d& pos1, const Vector2d& pos2)
 {
-  path_finder_->reset();
   if (path_finder_->astarSearch(pos1, pos2, 0.25, 0.002) == Astar2D::REACH_END)
     return Astar2D::pathLength(path_finder_->getPath());
   return 10000.0;
 }
 
-void ExplorationManager::computeATSPCostMatrix(
-    const Vector2d& cur_pos, const vector<Vector2d>& frontiers, Eigen::MatrixXd& mat)
-{
-  int dimen = frontiers.size() + 1;
-  mat.resize(dimen, dimen);
-
-  // Agent to frontiers
-  for (int i = 1; i < dimen; i++) {
-    mat(0, i) = computePathCost(cur_pos, frontiers[i - 1]);
-    mat(i, 0) = 0;
-  }
-
-  // Costs between frontiers
-  for (int i = 1; i < dimen; ++i) {
-    for (int j = i + 1; j < dimen; ++j) {
-      double cost = computePathCost(frontiers[i - 1], frontiers[j - 1]);
-      mat(i, j) = cost;
-      mat(j, i) = cost;
-    }
-  }
-
-  // Diag
-  for (int i = 0; i < dimen; ++i) {
-    mat(i, i) = 100000.0;
-  }
-}
-
 void ExplorationManager::computeATSPTour(
-    const Vector2d& cur_pos, const vector<Vector2d>& frontiers, vector<int>& indices)
+    const vector<SemanticFrontier>& frontiers, vector<int>& indices)
 {
   indices.clear();
   if (frontiers.empty()) {
@@ -424,84 +383,57 @@ void ExplorationManager::computeATSPTour(
     indices.push_back(0);
     return;
   }
-  /* change ATSP to lhk3 */
-  auto t1 = node_->get_clock()->now();
-
-  // Get cost matrix for current state and clusters
-  Eigen::MatrixXd cost_mat;
-  computeATSPCostMatrix(cur_pos, frontiers, cost_mat);
-  const int dimension = cost_mat.rows();
-
-  double mat_time = (node_->get_clock()->now() - t1).seconds();
-  t1 = node_->get_clock()->now();
-
-  // Initialize ATSP par file
-  // Create problem file
-  std::ofstream file(ep_->tsp_dir_ + "/atsp_tour.atsp");
-  file << "NAME : amtsp\n";
-  file << "TYPE : ATSP\n";
-  file << "DIMENSION : " + std::to_string(dimension) + "\n";
-  file << "EDGE_WEIGHT_TYPE : EXPLICIT\n";
-  file << "EDGE_WEIGHT_FORMAT : FULL_MATRIX\n";
-  file << "EDGE_WEIGHT_SECTION\n";
-  for (int i = 0; i < dimension; ++i) {
-    for (int j = 0; j < dimension; ++j) {
-      int int_cost = 100 * cost_mat(i, j);
-      file << int_cost << " ";
-    }
-    file << "\n";
+  using Tour = lkh_mtsp_solver::srv::SolveTour;
+  using Clock = std::chrono::steady_clock;
+  Clock::duration budget = std::chrono::seconds(2);
+  const bool fits = frontiers.size() + 1 <= Tour::Request::MAX_DIMENSION;
+  bool ready = tsp_client_->service_is_ready();
+  // Discovery can lag behind the first synchronized observation. The wait and
+  // the solver RPC share the existing budget. Topic mode still falls back immediately.
+  if (fits && !ready && node_->get_parameter_or("synchronous_steps", false)) {
+    const auto started = Clock::now();
+    ready = tsp_client_->wait_for_service(budget);
+    budget -= Clock::now() - started;
   }
-  file.close();
-
-  // Create par file
-  const int drone_num = 1;
-  file.open(ep_->tsp_dir_ + "/atsp_tour.par");
-  file << "SPECIAL\n";
-  file << "PROBLEM_FILE = " + ep_->tsp_dir_ + "/atsp_tour.atsp\n";
-  file << "SALESMEN = " << std::to_string(drone_num) << "\n";
-  file << "MTSP_OBJECTIVE = MINSUM\n";
-  file << "RUNS = 1\n";
-  file << "TRACE_LEVEL = 0\n";
-  file << "TOUR_FILE = " + ep_->tsp_dir_ + "/atsp_tour.tour\n";
-  file.close();
-
-  auto par_dir = ep_->tsp_dir_ + "/atsp_tour.atsp";
-
-  auto request = std::make_shared<lkh_mtsp_solver::srv::SolveMTSP::Request>();
-  request->prob = 1;
-
-  auto result = tsp_client_->async_send_request(request);
-  // Wait for service response without re-spinning the node (avoids executor conflict)
-  auto status = result.wait_for(std::chrono::seconds(5));
-  if (status != std::future_status::ready) {
-    RCLCPP_ERROR(node_->get_logger(), "Fail to solve ATSP.");
+  if (!fits || !ready || budget <= Clock::duration::zero()) {
+    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 10000,
+        "Tour service unavailable or too many frontiers, using the nearest reachable one");
     return;
   }
-
-  // Read optimal tour from the tour section of result file
-  std::ifstream res_file(ep_->tsp_dir_ + "/atsp_tour.tour");
-  std::string res;
-  while (getline(res_file, res)) {
-    // Go to tour section
-    if (res.compare("TOUR_SECTION") == 0)
-      break;
+  const Eigen::MatrixXd cost_mat = frontierCosts(frontiers,
+      [this](const Vector2d& a, const Vector2d& b) { return computePathCost(a, b); });
+  auto request = std::make_shared<Tour::Request>();
+  request->dimension = cost_mat.rows();
+  request->costs.reserve(cost_mat.size());
+  for (int i = 0; i < cost_mat.rows(); ++i) {
+    for (int j = 0; j < cost_mat.cols(); ++j) {
+      const double cost = cost_mat(i, j);
+      if (!std::isfinite(cost) || cost < 0.0)
+        return;
+      request->costs.push_back(static_cast<int32_t>(
+          std::min(100.0 * cost, static_cast<double>(Tour::Request::MAX_COST))));
+    }
   }
-
-  // Read path for ATSP formulation
-  while (getline(res_file, res)) {
-    // Read indices of frontiers in optimal tour
-    int id = stoi(res);
-    if (id == 1)  // Ignore the current state
-      continue;
-    if (id == -1)
-      break;
-    indices.push_back(id - 2);  // Idx of solver-2 == Idx of frontier
+  auto result = tsp_client_->async_send_request(request);
+  if (result.wait_for(budget) != std::future_status::ready) {
+    tsp_client_->remove_pending_request(result);
+    RCLCPP_WARN(node_->get_logger(), "Tour service timed out");
+    return;
   }
-
-  res_file.close();
-
-  double tsp_time = (node_->get_clock()->now() - t1).seconds();
-  RCLCPP_WARN(node_->get_logger(), "[ATSP Tour] Cost mat: %lf, TSP: %lf", mat_time, tsp_time);
+  const auto response = result.get();
+  if (!response->success || response->order.size() != frontiers.size()) {
+    RCLCPP_WARN(node_->get_logger(), "Invalid solver response: %s", response->message.c_str());
+    return;
+  }
+  vector<bool> seen(request->dimension, false);
+  for (int vertex : response->order) {
+    if (vertex <= 0 || static_cast<size_t>(vertex) >= seen.size() || seen[vertex]) {
+      indices.clear();
+      return;
+    }
+    seen[vertex] = true;
+    indices.push_back(vertex - 1);
+  }
 }
 
 Vector2d ExplorationManager::findNearestObjectPoint(
@@ -512,42 +444,18 @@ Vector2d ExplorationManager::findNearestObjectPoint(
     return Vector2d(-1000.0, -1000.0);
   }
 
-  // Filter out NaN/Inf points
-  pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> valid_cloud(new pcl::PointCloud<pcl::PointXYZ>);
+  // Only one query is needed. A linear scan avoids copying the cloud and
+  // constructing a separate k-d tree for every planning step.
+  double best_distance = std::numeric_limits<double>::infinity();
+  Vector2d nearest(-1000.0, -1000.0);
   for (const auto& pt : object_cloud->points) {
-    if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
-      valid_cloud->points.push_back(pt);
+    const double d = (start - Vector3d(pt.x, pt.y, pt.z)).squaredNorm();
+    if (d < best_distance) {
+      best_distance = d;
+      nearest = Vector2d(pt.x, pt.y);
     }
   }
-  if (valid_cloud->empty()) {
-    RCLCPP_ERROR(node_->get_logger(), "[Bug] All object cloud points are NaN/Inf.");
-    return Vector2d(-1000.0, -1000.0);
-  }
-
-  pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
-  kdtree.setInputCloud(valid_cloud);
-  std::vector<int> pointIdxNKNSearch(1);
-  std::vector<float> pointNKNSquaredDistance(1);
-
-  pcl::PointXYZ cur_pt;
-  cur_pt.x = start(0);
-  cur_pt.y = start(1);
-  cur_pt.z = start(2);
-
-  // Check if search point is valid
-  if (!std::isfinite(cur_pt.x) || !std::isfinite(cur_pt.y) || !std::isfinite(cur_pt.z)) {
-    RCLCPP_ERROR(node_->get_logger(), "[Bug] Start point has NaN/Inf coordinates.");
-    return Vector2d(-1000.0, -1000.0);
-  }
-
-  if (kdtree.nearestKSearch(cur_pt, 1, pointIdxNKNSearch, pointNKNSquaredDistance) <= 0) {
-    RCLCPP_ERROR(node_->get_logger(), "[Bug] No nearest object point found.");
-    return Vector2d(-1000.0, -1000.0);  // Error indicator
-  }
-
-  int nearest_idx = pointIdxNKNSearch[0];
-  auto nearest_point = valid_cloud->points[nearest_idx];
-  return Vector2d(nearest_point.x, nearest_point.y);
+  return nearest;
 }
 
 bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d,
@@ -555,32 +463,20 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
     Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path,
     const std::string& debug_msg)
 {
-  path_finder_->reset();
   if (path_finder_->astarSearch(start2d, object_pose, distance, max_search_time) ==
       Astar2D::REACH_END) {
     std::vector<Eigen::Vector2d> path = path_finder_->getPath();
-    Vector2d tmp_pos(-1000.0, -1000.0);
-
-    // Find valid position along the path (from end to start)
-    for (int i = path.size() - 1; i >= 0; i--) {
-      if (sdf_map_->getOccupancy(path[i]) != SDFMap2D::OCCUPIED &&
-          sdf_map_->getOccupancy(path[i]) != SDFMap2D::UNKNOWN &&
-          sdf_map_->getInflateOccupancy(path[i]) != 1) {
-        tmp_pos = path[i];
-        break;
-      }
-    }
-
-    // Search path to the valid position
-    path_finder_->reset();
-    if (path_finder_->astarSearch(start2d, tmp_pos, 0.2, max_search_time) == Astar2D::REACH_END) {
-      refined_path = path_finder_->getPath();
-      refined_pos = tmp_pos;
-      if (!debug_msg.empty()) {
-        RCLCPP_WARN(node_->get_logger(), "%s", debug_msg.c_str());
-      }
-      return true;
-    }
+    // The object itself may occupy an obstacle. Keep the already searched
+    // path up to its last known free point instead of starting a second A*.
+    while (!path.empty() && (sdf_map_->getOccupancy(path.back()) != SDFMap2D::FREE ||
+                             sdf_map_->getInflateOccupancy(path.back()) == 1))
+      path.pop_back();
+    if (path.empty())
+      return false;
+    refined_pos = path.back();
+    refined_path = std::move(path);
+    RCLCPP_DEBUG(node_->get_logger(), "%s", debug_msg.c_str());
+    return true;
   }
   return false;
 }
@@ -590,6 +486,8 @@ bool ExplorationManager::searchObjectPath(const Vector3d& start,
     Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path)
 {
   const double max_search_time = 0.2;  // Maximum planning time per attempt
+  if (!object_cloud || object_cloud->points.empty())
+    return false;
   Vector2d start2d = Vector2d(start(0), start(1));
 
   // Find nearest accessible point in object cloud
@@ -632,8 +530,8 @@ void ExplorationManager::getSortedSemanticFrontiers(const Vector2d& cur_pos,
 
     // Find maximum semantic value in neighborhood (ignoring occupied cells)
     for (auto& nbr : nbrs) {
-      if (sdf_map_->getInflateOccupancy(idx) == 1 ||
-          sdf_map_->getOccupancy(idx) == SDFMap2D::OCCUPIED)
+      if (!sdf_map_->isInMap(nbr) || sdf_map_->getInflateOccupancy(nbr) == 1 ||
+          sdf_map_->getOccupancy(nbr) == SDFMap2D::OCCUPIED)
         continue;
       value = std::max(value, sdf_map_->value_map_->getValue(nbr));
     }
@@ -649,12 +547,12 @@ void ExplorationManager::getSortedSemanticFrontiers(const Vector2d& cur_pos,
     }
     else {
       sem_frontier.path_length = Astar2D::pathLength(tmp_path);
-      sem_frontier.path = tmp_path;
+      sem_frontier.path = std::move(tmp_path);
     }
 
     // Only include frontiers with valid paths
     if (!sem_frontier.path.empty())
-      sem_frontiers.push_back(sem_frontier);
+      sem_frontiers.push_back(std::move(sem_frontier));
   }
 
   // Sort by semantic value (desc) then by path length (asc)
@@ -669,6 +567,7 @@ void ExplorationManager::calcSemanticFrontierInfo(const vector<SemanticFrontier>
     std::cout << "No semantic frontiers available." << std::endl;
     max_to_mean = 1.0;  // Neutral ratio
     std_dev = 0.0;      // No variation
+    mean = 0.0;
     return;
   }
 
@@ -686,7 +585,7 @@ void ExplorationManager::calcSemanticFrontierInfo(const vector<SemanticFrontier>
   for (const auto& frontier : sem_frontiers)
     variance_sum += (frontier.semantic_value - mean) * (frontier.semantic_value - mean);
 
-  max_to_mean = max_value / mean;
+  max_to_mean = max_value / std::max(std::abs(mean), 1e-9);
   std_dev = std::sqrt(variance_sum / sem_frontiers.size());
 
   // Print summary statistics
@@ -705,6 +604,10 @@ void ExplorationManager::calcSemanticFrontierInfo(const vector<SemanticFrontier>
 bool ExplorationManager::planTrajectory(
     const Eigen::VectorXd& start, const Eigen::VectorXd& end, const Vector3d& ctrl)
 {
+  if (start.size() != 5 || end.size() != 5 || !start.allFinite() || !end.allFinite() ||
+      !ctrl.allFinite() || !sdf_map_->isInMap(Vector2d(start[0], start[1])) ||
+      !sdf_map_->isInMap(Vector2d(end[0], end[1])))
+    return false;
   if (!gcopter_ || !kinoastar_) {
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
         "[ExplorationManager] GCopter or KinoAstar not initialized for real-world mode");
@@ -723,8 +626,8 @@ bool ExplorationManager::planTrajectory(
 
   if (kinoastar_->has_path_) {
     kinoastar_->kinoastarFlatPathPub(kinoastar_->flat_trajs_);
-    gcopter_->minco_plan();
-    std::vector<Trajectory<7, 3>> final_trajes = gcopter_->final_trajes;
+    if (!gcopter_->minco_plan())
+      return false;
     gcopter_->mincoPathPub(gcopter_->final_trajes, gcopter_->final_singuls);
     return true;
   }

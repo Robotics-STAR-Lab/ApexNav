@@ -1,0 +1,10 @@
+# Row-major ATSP costs. Vertex 0 is the current position.
+uint32 MAX_DIMENSION=64
+int32 MAX_COST=10000000
+uint32 dimension
+int32[] costs
+---
+bool success
+# Zero-based matrix vertices in visit order, excluding vertex 0.
+int32[] order
+string message

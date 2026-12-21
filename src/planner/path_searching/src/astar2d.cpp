@@ -1,22 +1,16 @@
 #include <path_searching/astar2d.h>
-#include <sstream>
+#include <array>
 #include <chrono>
 
 using namespace std;
 using namespace Eigen;
 
 namespace apexnav_planner {
-Astar2D::~Astar2D()
-{
-  for (int i = 0; i < allocate_num_; i++) delete path_node_pool_[i];
-}
+Astar2D::~Astar2D() = default;
 
 void Astar2D::init(rclcpp::Node::SharedPtr node, const SDFMap2D::Ptr& sdf_map)
 {
-  // Free existing node pool before reallocation to prevent leak on re-init
-  for (auto* ptr : path_node_pool_) {
-    delete ptr;
-  }
+  reset();
   path_node_pool_.clear();
 
   if (!node->has_parameter("astar.resolution_astar")) {
@@ -27,6 +21,9 @@ void Astar2D::init(rclcpp::Node::SharedPtr node, const SDFMap2D::Ptr& sdf_map)
   }
   node->get_parameter("astar.resolution_astar", resolution_);
   node->get_parameter("astar.lambda_heu", lambda_heu_);
+  if (!std::isfinite(resolution_) || resolution_ <= 0.0 || !std::isfinite(lambda_heu_) ||
+      lambda_heu_ < 0.0 || !sdf_map)
+    throw std::invalid_argument("Invalid A* configuration");
   allocate_num_ = 1000000;
 
   this->sdf_map_ = sdf_map;
@@ -37,8 +34,8 @@ void Astar2D::init(rclcpp::Node::SharedPtr node, const SDFMap2D::Ptr& sdf_map)
   cout << "origin_: " << origin_.transpose() << endl;
   cout << "map size: " << map_size_2d_.transpose() << endl;
 
-  path_node_pool_.resize(allocate_num_);
-  for (int i = 0; i < allocate_num_; i++) path_node_pool_[i] = new Node2D;
+  // A deque keeps existing node addresses valid while growing on demand.
+  path_node_pool_.emplace_back();
   use_node_num_ = 0;
   iter_num_ = 0;
   early_terminate_cost_ = 0.0;
@@ -52,15 +49,17 @@ void Astar2D::reset()
 
   std::priority_queue<Node2DPtr, std::vector<Node2DPtr>, NodeComparator2D> empty_queue;
   open_set_.swap(empty_queue);
-  for (int i = 0; i < use_node_num_; i++) {
-    path_node_pool_[i]->parent = nullptr;
-  }
+  early_terminate_cost_ = 0.0;
   use_node_num_ = 0;
   iter_num_ = 0;
 }
 
 void Astar2D::setResolution(const double& res)
 {
+  if (!std::isfinite(res) || res <= 0.0) {
+    RCLCPP_WARN(rclcpp::get_logger("astar2d"), "Ignoring invalid A* resolution: %f", res);
+    return;
+  }
   resolution_ = res;
   this->inv_resolution_ = 1.0 / resolution_;
 }
@@ -68,7 +67,13 @@ void Astar2D::setResolution(const double& res)
 int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d& end_pt,
     double success_dist, double max_time, int safety_mode)
 {
-  Node2DPtr cur_node = path_node_pool_[0];
+  reset();
+  if (!start_pt.allFinite() || !end_pt.allFinite() || !std::isfinite(max_time) ||
+      !std::isfinite(success_dist) || !sdf_map_ || path_node_pool_.empty() || max_time <= 0.0 || success_dist < 0.0 ||
+      !sdf_map_->isInMap(start_pt) || !sdf_map_->isInMap(end_pt))
+    return NO_PATH;
+
+  Node2DPtr cur_node = &path_node_pool_[0];
   cur_node->parent = nullptr;
   cur_node->position = start_pt;
   posToIndex(start_pt, cur_node->index);
@@ -87,6 +92,11 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
   /* ---------- search loop ---------- */
   while (!open_set_.empty()) {
     cur_node = open_set_.top();
+    open_set_.pop();
+    auto best = open_set_map_.find(cur_node->index);
+    if (best == open_set_map_.end() || best->second != cur_node)
+      continue;  // A better path replaced this queued node.
+
     bool reach_end =
         abs(cur_node->index(0) - end_index(0)) <= 1 && abs(cur_node->index(1) - end_index(1)) <= 1;
     if ((cur_node->position - end_pt).norm() < success_dist)
@@ -104,17 +114,17 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
       return NO_PATH;
     }
 
-    open_set_.pop();
-    open_set_map_.erase(cur_node->index);
+    open_set_map_.erase(best);
     close_set_map_.insert(make_pair(cur_node->index, 1));
     iter_num_ += 1;
 
     Eigen::Vector2d cur_pos = cur_node->position;
     Eigen::Vector2d nbr_pos;
 
-    std::vector<Eigen::Vector2d> steps = generateSteps(cur_pos);
-    for (auto step : steps) {
+    for (const auto& step : generateSteps()) {
       nbr_pos = cur_pos + step;
+      if (!sdf_map_->isInMap(nbr_pos))
+        continue;
 
       // Skip safety raycast if still near start to avoid immediate termination
       if ((nbr_pos - start_pt).norm() > 0.25) {
@@ -143,25 +153,19 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
       if (close_set_map_.find(nbr_idx) != close_set_map_.end())
         continue;
 
-      Node2DPtr neighbor;
-      double tmp_g_score = step.norm() + cur_node->g_score;
+      const double tmp_g_score = step.norm() + cur_node->g_score;
       auto node_iter = open_set_map_.find(nbr_idx);
-      if (node_iter == open_set_map_.end()) {
-        neighbor = path_node_pool_[use_node_num_];
-        use_node_num_ += 1;
-        if (use_node_num_ == allocate_num_) {
-          cout << "run out of node pool." << endl;
-          return NO_PATH;
-        }
-        neighbor->index = nbr_idx;
-        neighbor->position = nbr_pos;
-      }
-      else if (tmp_g_score < node_iter->second->g_score) {
-        neighbor = node_iter->second;
-      }
-      else
+      if (node_iter != open_set_map_.end() && tmp_g_score >= node_iter->second->g_score)
         continue;
-
+      if (use_node_num_ >= allocate_num_)
+        return NO_PATH;
+      // Never mutate a key in the priority queue. The old entry is discarded
+      // when popped, and this position belongs to the new parent.
+      if (static_cast<std::size_t>(use_node_num_) == path_node_pool_.size())
+        path_node_pool_.emplace_back();
+      auto* neighbor = &path_node_pool_[use_node_num_++];
+      neighbor->index = nbr_idx;
+      neighbor->position = nbr_pos;
       neighbor->parent = cur_node;
       neighbor->g_score = tmp_g_score;
       neighbor->f_score = tmp_g_score + lambda_heu_ * getDiagHeu(nbr_pos, end_pt);
@@ -172,29 +176,16 @@ int Astar2D::astarSearch(const Eigen::Vector2d& start_pt, const Eigen::Vector2d&
   return NO_PATH;
 }
 
-std::vector<Eigen::Vector2d> Astar2D::generateSteps(Eigen::Vector2d pos)
+const std::array<Eigen::Vector2d, 12>& Astar2D::generateSteps()
 {
-  vector<Eigen::Vector2d> steps;
-
-  // Normal Astar Step
-  // for (double dx = -resolution_; dx <= resolution_ + 1e-3; dx += resolution_)
-  //   for (double dy = -resolution_; dy <= resolution_ + 1e-3; dy += resolution_) {
-  //     Eigen::Vector2d step;
-  //     step << dx, dy;
-  //     if (step.norm() < 1e-3)
-  //       continue;
-  //     steps.push_back(step);
-  //   }
-
-  // Habitat-like stepping (12 directions)
-  const double step_length = 0.25;
-  const double angle_increment = M_PI / 6;
-
-  for (int i = 0; i < 12; ++i) {
-    double angle = i * angle_increment;
-    Eigen::Vector2d step(step_length * cos(angle), step_length * sin(angle));
-    steps.push_back(step);
-  }
+  static const auto steps = [] {
+    std::array<Eigen::Vector2d, 12> result;
+    for (std::size_t i = 0; i < result.size(); ++i) {
+      const double angle = i * (M_PI / 6);
+      result[i] = Eigen::Vector2d(0.25 * std::cos(angle), 0.25 * std::sin(angle));
+    }
+    return result;
+  }();
   return steps;
 }
 
@@ -240,7 +231,7 @@ void Astar2D::backtrack(const Node2DPtr& end_node, const Eigen::Vector2d& end)
 std::vector<Eigen::Vector2d> Astar2D::getVisited()
 {
   vector<Eigen::Vector2d> visited;
-  for (int i = 0; i < use_node_num_; ++i) visited.push_back(path_node_pool_[i]->position);
+  for (int i = 0; i < use_node_num_; ++i) visited.push_back(path_node_pool_[i].position);
   return visited;
 }
 

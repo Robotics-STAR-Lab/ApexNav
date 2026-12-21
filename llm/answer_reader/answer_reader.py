@@ -1,41 +1,49 @@
+"""Read cached target hints without executing text or caching invalid responses."""
+
+import ast
+import math
+from numbers import Real
+from pathlib import Path
+
 from llm.answer import get_answer
 
+
+def _validate(label, answer):
+    if not isinstance(answer, (list, tuple)):
+        raise ValueError(f"Expected a list of hints for {label!r}")
+    if not answer:
+        return [], "everywhere", 0.0
+    if len(answer) < 2:
+        raise ValueError(f"LLM answer for {label!r} must end with a score and room")
+    *alternatives, score, room = answer
+    if not all(isinstance(x, str) and x.strip() for x in [*alternatives, room]):
+        raise ValueError(f"Invalid alternatives or room for {label!r}")
+    if (isinstance(score, bool) or not isinstance(score, Real)
+            or not math.isfinite(score) or not 0 <= score <= 1):
+        raise ValueError(f"Expected a finite score in [0, 1] for {label!r}")
+    return [x.strip() for x in alternatives], room.strip(), float(score)
+
+
 def read_answer(llm_answer_path, llm_response_path, label, llm_client):
-    label_existing = False
+    answers = Path(llm_answer_path)
+    if answers.exists():
+        with answers.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.startswith(f"{label}:"):
+                    try:
+                        entry = ast.literal_eval(line[len(label) + 1:].strip())
+                    except (SyntaxError, ValueError) as exc:
+                        raise ValueError(f"Invalid cached LLM answer for {label!r}") from exc
+                    return _validate(label, entry)
 
-    with open(llm_answer_path, "a+") as f:
-        f.seek(0)
-        lines = f.readlines()
-
-        for line in lines:
-            if line.startswith(f"{label}:"):
-                label_existing = True
-                llm_answer = eval(line[len(label) + 1 :].strip())
-                print(f"Already have Answer for {label}: {llm_answer}")
-                break
-
-        if not label_existing:
-            llm_answer, response = get_answer(prompt=label, client=llm_client)
-            print(llm_answer)
-            f.write(f"\n{label}: {llm_answer}")
-            print(f"New Answer for {label}: {llm_answer}")
-            # Write the response to the llm_response_path file
-            with open(llm_response_path, "a+") as response_file:
-                response_file.write(
-                    f"\n{label}: {response}"
-                )  # Write the label and its corresponding response to the file
-                print(f"Response saved to {llm_response_path}: {response}")
-                
-    if isinstance(llm_answer[-1], str):
-        room = llm_answer[-1]
-        llm_answer.pop()
-    else:
-        raise ValueError("Room answer is not correct!!!!")
-
-    if isinstance(llm_answer[-1], float):
-        fusion_score = llm_answer[-1]
-        llm_answer.pop()
-    else:
-        raise ValueError("Score answer is not correct!!!!")
-    
-    return llm_answer, room, fusion_score
+    answer, response = get_answer(prompt=label, client=llm_client)
+    result = _validate(label, answer)
+    if answer:
+        responses = Path(llm_response_path)
+        answers.parent.mkdir(parents=True, exist_ok=True)
+        responses.parent.mkdir(parents=True, exist_ok=True)
+        with answers.open("a", encoding="utf-8") as stream:
+            stream.write(f"\n{label}: {list(answer)!r}\n")
+        with responses.open("a", encoding="utf-8") as stream:
+            stream.write(f"\n{label}: {response}\n")
+    return result

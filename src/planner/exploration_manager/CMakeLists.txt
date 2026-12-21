@@ -38,9 +38,18 @@ include_directories(
 )
 
 # 실행 파일 생성
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(frontier_costs_test test/frontier_costs.cpp)
+  target_include_directories(frontier_costs_test PRIVATE include)
+  target_link_libraries(frontier_costs_test Eigen3::Eigen)
+  add_test(NAME frontier_costs COMMAND frontier_costs_test)
+endif()
+
 add_executable(exploration_node
   src/exploration_node.cpp
   src/exploration_fsm.cpp
+  src/plan_step.cpp
   src/exploration_fsm_traj.cpp
   src/exploration_manager.cpp
 )
@@ -104,5 +113,12 @@ ament_export_dependencies(
   tf2
   tf2_ros
 )
+
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(step_safety_test test/step_safety.cpp)
+  target_include_directories(step_safety_test PRIVATE include)
+  add_test(NAME step_safety COMMAND step_safety_test)
+endif()
 
 ament_package()

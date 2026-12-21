@@ -1,4 +1,5 @@
 #include <exploration_manager/exploration_manager.h>
+#include <plan_env/map_ros.h>
 #include <exploration_manager/exploration_fsm_traj.h>
 #include <exploration_manager/exploration_data.h>
 #include <vis_utils/planning_visualization.h>
@@ -24,6 +25,7 @@ void ExplorationFSMReal::init(rclcpp::Node::SharedPtr node)
   fp_->vis_scale_ = expl_manager_->sdf_map_->getResolution() * FSMConstantsReal::VIS_SCALE_FACTOR;
 
   state_ = RealFSM::State::INIT;
+  replan_fail_count_ = 0;
 
   // Load real-world specific parameters
   if (!node_->has_parameter("fsm/replan_time")) {
@@ -92,6 +94,12 @@ void ExplorationFSMReal::FSMCallback()
 {
   exec_timer_->cancel();
 
+  if (fd_->have_odom_ && std::chrono::steady_clock::now() - last_odom_time_ > 500ms) {
+    fd_->have_odom_ = false;
+    emergencyStop();
+    transitState(RealFSM::State::INIT, "Stale odometry");
+  }
+
   // Publish current state
   std_msgs::msg::Int32 ros_state_msg;
   ros_state_msg.data = static_cast<int>(state_);
@@ -99,10 +107,12 @@ void ExplorationFSMReal::FSMCallback()
 
   switch (state_) {
     case RealFSM::State::INIT: {
-      // Wait for odometry and target confidence threshold
-      if (!fd_->have_odom_ || !fd_->have_confidence_) {
+      // An episode reset also replaces the synchronized depth/pose subscribers.
+      // Odometry and a threshold can arrive before the first distance map.
+      if (!fd_->have_odom_ || !fd_->have_confidence_ ||
+          !expl_manager_->sdf_map_->rosInterface().hasIntegratedMap()) {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-            "[Real] No odom || No target confidence threshold.");
+            "[Real] Waiting for odometry, target confidence and an updated map.");
         exec_timer_->reset();
         return;
       }
@@ -122,6 +132,7 @@ void ExplorationFSMReal::FSMCallback()
     case RealFSM::State::FINISH: {
       fd_->static_state_ = true;
       if (!fd_->have_finished_) {
+        emergencyStop();
         fd_->have_finished_ = true;
         clearVisMarker();
         // Signal habitat to stop
@@ -291,6 +302,10 @@ TrajPlannerResult ExplorationFSMReal::callTrajectoryPlanner()
   Eigen::Vector2d goal_pos = expl_manager_->ed_->next_pos_;
   double goal_yaw = 0.0;
   auto path = expl_manager_->ed_->next_best_path_;
+  if (path.empty()) {
+    RCLCPP_WARN(node_->get_logger(), "[Real] Planner returned an empty path");
+    return TrajPlannerResult::FAILED;
+  }
   selectLocalTarget(fd_->start_pt_.head(2), path, 4.0, goal_pos, goal_yaw);
 
   // Check if reached object
@@ -316,7 +331,7 @@ TrajPlannerResult ExplorationFSMReal::callTrajectoryPlanner()
     fd_->newest_traj_ = expl_manager_->gcopter_->local_trajectory_;
     return TrajPlannerResult::SUCCESS;
   }
-
+  RCLCPP_WARN(node_->get_logger(), "[Real] GCopter failed to produce a trajectory");
   return TrajPlannerResult::FAILED;
 }
 
@@ -353,6 +368,11 @@ void ExplorationFSMReal::selectLocalTarget(const Eigen::Vector2d& current_pos,
     const std::vector<Eigen::Vector2d>& path, const double& local_distance,
     Eigen::Vector2d& target_pos, double& target_yaw)
 {
+  if (path.empty()) {
+    target_pos = current_pos;
+    target_yaw = fd_->odom_yaw_;
+    return;
+  }
   // First, try to find a collision-free target from the end of path
   for (int i = path.size() - 2; i >= 0; i--) {
     target_yaw = atan2(path.back()(1) - path[i](1), path.back()(0) - path[i](0));
@@ -374,6 +394,7 @@ void ExplorationFSMReal::selectLocalTarget(const Eigen::Vector2d& current_pos,
   }
 
   // Select local target within local_distance
+  start_path_id = std::min(start_path_id, static_cast<int>(path.size()) - 1);
   double len = (path[start_path_id] - current_pos).norm();
   for (int i = start_path_id + 1; i < (int)path.size(); i++) {
     len += (path[i] - path[i - 1]).norm();
@@ -450,7 +471,7 @@ void ExplorationFSMReal::visualize()
   // Draw objects
   static int last_obj_num = 0;
   for (int i = 0; i < (int)ed_ptr->objects_.size(); ++i) {
-    int label = ed_ptr->object_labels_[i];
+    int label = i < static_cast<int>(ed_ptr->object_labels_.size()) ? ed_ptr->object_labels_[i] : -1;
     visualization_->drawCubes(vec2dTo3d(ed_ptr->objects_[i]), fp_->vis_scale_,
         visualization_->getColor(double(label) / 5.0, 1.0), "object", i, 4);
   }
@@ -525,37 +546,20 @@ void ExplorationFSMReal::triggerCallback(const geometry_msgs::msg::PoseStamped::
 
 void ExplorationFSMReal::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
-  fd_->odom_pos_(0) = msg->pose.pose.position.x;
-  fd_->odom_pos_(1) = msg->pose.pose.position.y;
-  fd_->odom_pos_(2) = msg->pose.pose.position.z;
-
-  fd_->odom_orient_.w() = msg->pose.pose.orientation.w;
-  fd_->odom_orient_.x() = msg->pose.pose.orientation.x;
-  fd_->odom_orient_.y() = msg->pose.pose.orientation.y;
-  fd_->odom_orient_.z() = msg->pose.pose.orientation.z;
-
-  Eigen::Vector3d rot_x = fd_->odom_orient_.toRotationMatrix().block<3, 1>(0, 0);
-  fd_->odom_yaw_ = atan2(rot_x(1), rot_x(0));
-
-  // Extract linear velocity
-  fd_->odom_vel_(0) = msg->twist.twist.linear.x;
-  fd_->odom_vel_(1) = msg->twist.twist.linear.y;
-  fd_->odom_vel_(2) = msg->twist.twist.linear.z;
-
-  // Extract angular velocity
-  fd_->odom_omega_(0) = msg->twist.twist.angular.x;
-  fd_->odom_omega_(1) = msg->twist.twist.angular.y;
-  fd_->odom_omega_(2) = msg->twist.twist.angular.z;
-
-  fd_->have_odom_ = true;
-
-  // Publish robot marker for visualization
-  publishRobotMarker();
+  if (!fd_->updateOdometry(*msg, *expl_manager_->sdf_map_)) {
+    fd_->have_odom_ = false;
+    emergencyStop();
+    transitState(RealFSM::State::INIT, "Invalid odometry");
+    return;
+  }
+  last_odom_time_ = std::chrono::steady_clock::now();
+  if (robot_marker_pub_->get_subscription_count())
+    publishRobotMarker();
 }
 
 void ExplorationFSMReal::confidenceThresholdCallback(const std_msgs::msg::Float64::SharedPtr msg)
 {
-  if (fd_->have_confidence_)
+  if (!std::isfinite(msg->data) || msg->data < 0.0 || msg->data > 1.0)
     return;
   fd_->have_confidence_ = true;
   expl_manager_->sdf_map_->object_map2d_->setConfidenceThreshold(msg->data);
@@ -570,6 +574,14 @@ void ExplorationFSMReal::goalCallback(const geometry_msgs::msg::PoseWithCovarian
   tf2::Quaternion q(msg->pose.pose.orientation.x, msg->pose.pose.orientation.y,
       msg->pose.pose.orientation.z, msg->pose.pose.orientation.w);
 
+  if (!fd_->have_odom_ || std::chrono::steady_clock::now() - last_odom_time_ > 500ms ||
+      !expl_manager_->sdf_map_->rosInterface().hasIntegratedMap() ||
+      !expl_manager_->sdf_map_->isInMap(Eigen::Vector2d(x, y)) ||
+      !std::isfinite(q.length2()) || q.length2() < 1e-16) {
+    RCLCPP_WARN(node_->get_logger(), "[Real] Ignoring invalid goal or missing odometry/map");
+    return;
+  }
+  q.normalize();
   double roll, pitch, yaw;
   tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
 
@@ -579,7 +591,10 @@ void ExplorationFSMReal::goalCallback(const geometry_msgs::msg::PoseWithCovarian
   goal_state << x, y, yaw, 0.0, 0.0;
   if ((current_state.head(2) - goal_state.head(2)).norm() > 0.2) {
     current_control << 0.0, 0.0, 0.0;
-    expl_manager_->planTrajectory(current_state, goal_state, current_control);
+    if (!expl_manager_->planTrajectory(current_state, goal_state, current_control)) {
+      emergencyStop();
+      return;
+    }
     trajectory_manager::msg::PolyTraj poly_msg;
     polyTraj2ROSMsg(expl_manager_->gcopter_->local_trajectory_, poly_msg);
     poly_traj_pub_->publish(poly_msg);
@@ -718,6 +733,7 @@ void ExplorationFSMReal::habitatStateCallback(const std_msgs::msg::Int32::Shared
   // HABITAT_STATE::EPISODE_FINISH = 3
   if (msg->data == 3) {
     RCLCPP_INFO(node_->get_logger(), "[Real] Episode finished, reinitializing...");
+    emergencyStop();
     init(node_);
   }
 }

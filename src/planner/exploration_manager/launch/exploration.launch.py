@@ -57,13 +57,9 @@ def generate_launch_description():
     cx_arg = DeclareLaunchArgument('cx', default_value='320.0')
     cy_arg = DeclareLaunchArgument('cy', default_value='240.0')
     fx_arg = DeclareLaunchArgument('fx', default_value='388.1910413097385')
-    fy_arg = DeclareLaunchArgument('fy', default_value='422.0475153598262')
+    fy_arg = DeclareLaunchArgument('fy', default_value=LaunchConfiguration('fx'))
 
-    # Load YAML config for simulation mode
-    config_file = os.path.join(
-        os.path.dirname(exploration_manager_share),
-        '..', '..', '..', 'config', 'habitat_eval_hm3dv2.yaml'
-    )
+    synchronous_arg = DeclareLaunchArgument('synchronous_steps', default_value='false')
 
     # Include algorithm launch file
     algorithm_launch = IncludeLaunchDescription(
@@ -72,6 +68,7 @@ def generate_launch_description():
         ]),
         launch_arguments={
             'is_real_world_': LaunchConfiguration('is_real_world'),
+            'synchronous_steps': LaunchConfiguration('synchronous_steps'),
             'map_size_x_': LaunchConfiguration('map_size_x'),
             'map_size_y_': LaunchConfiguration('map_size_y'),
             'odometry_topic_': LaunchConfiguration('odom_topic'),
@@ -89,6 +86,7 @@ def generate_launch_description():
         map_size_x_arg,
         map_size_y_arg,
         is_real_world_arg,
+        synchronous_arg,
         odom_topic_arg,
         sensor_pose_topic_arg,
         depth_topic_arg,

@@ -22,6 +22,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <plan_env/srv/plan_step.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <std_msgs/msg/float64.hpp>
 
@@ -61,10 +62,14 @@ public:
   void setMap(SDFMap2D* map);
   void setNode(rclcpp::Node::SharedPtr node);
   void init();
+  // Topic-based planning requires one integrated observation from this episode.
+  bool hasIntegratedMap() const { return map_ready_; }
+  static bool validDetections(const plan_env::msg::MultipleMasksWithConfidence& objects);
+  bool applyObservation(const plan_env::srv::PlanStep::Request::SharedPtr& frame);
 
 private:
   // ROS2 callback functions
-  void depthPoseCallback(  ///< Process synchronized depth image and pose data
+  bool depthPoseCallback(  ///< Process synchronized depth image and pose data
       const sensor_msgs::msg::Image::ConstSharedPtr& img,
       const nav_msgs::msg::Odometry::ConstSharedPtr& pose);
   void updateESDFCallback();
@@ -85,7 +90,7 @@ private:
   void publishUpdateRange();
   void publishPointCloud(
       const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& pub,
-      const PointCloud3D::Ptr& point_cloud);
+      const PointCloud3D::Ptr& point_cloud, const builtin_interfaces::msg::Time* stamp = nullptr);
 
   // Data processing functions
   void processDepthImage();     ///< Process raw depth image into 3D point cloud
@@ -151,13 +156,13 @@ private:
 
   // Map state flags
   bool local_updated_, esdf_need_update_;
+  bool map_ready_ = false;
 
   // Current sensor data
   Eigen::Vector3d camera_pos_;                ///< Current camera position in world frame
   Eigen::Quaterniond camera_q_;               ///< Current camera orientation quaternion
   unique_ptr<cv::Mat> depth_image_;           ///< Current depth image data
-  vector<Eigen::Vector3d> proj_points_;       ///< Projected 3D points from depth image
-  int proj_points_cnt_;                       ///< Count of valid projected points
+  std::size_t proj_points_cnt_ = 0;                       ///< Count of valid projected points
   PointCloud3D::Ptr depth_cloud_;             ///< Raw 3D point cloud from depth sensor
   PointCloud2D::Ptr filtered_depth_cloud2d_;  ///< Filtered 2D point cloud for occupancy mapping
 
@@ -460,22 +465,16 @@ inline void MapROS::publishValueMap()
 }
 
 inline void MapROS::publishPointCloud(
-    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& pub, const PointCloud3D::Ptr& point_cloud)
+    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& pub, const PointCloud3D::Ptr& point_cloud,
+    const builtin_interfaces::msg::Time* stamp)
 {
-  Point3D pt;
-  PointCloud3D cloud;
-  // Copy all points from input cloud
-  for (int i = 0; i < (int)point_cloud->points.size(); ++i) cloud.push_back(point_cloud->points[i]);
-
-  // Set cloud metadata
-  cloud.width = cloud.points.size();
-  cloud.height = 1;
-  cloud.is_dense = true;
-  cloud.header.frame_id = frame_id_;
-
-  // Convert and publish
+  if (!pub || !point_cloud || pub->get_subscription_count() == 0)
+    return;
   sensor_msgs::msg::PointCloud2 cloud_msg;
-  pcl::toROSMsg(cloud, cloud_msg);
+  pcl::toROSMsg(*point_cloud, cloud_msg);
+  if (stamp)
+    cloud_msg.header.stamp = *stamp;
+  cloud_msg.header.frame_id = frame_id_;
   pub->publish(cloud_msg);
 }
 

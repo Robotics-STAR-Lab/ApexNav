@@ -1,8 +1,10 @@
 
 #include <exploration_manager/exploration_manager.h>
 #include <exploration_manager/exploration_fsm.h>
+#include <exploration_manager/step_safety.h>
 #include <exploration_manager/exploration_data.h>
 #include <vis_utils/planning_visualization.h>
+#include <plan_env/map_ros.h>
 
 using namespace std::chrono_literals;
 
@@ -21,8 +23,23 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   fp_->vis_scale_ = expl_manager_->sdf_map_->getResolution() * FSMConstants::VIS_SCALE_FACTOR;
 
   state_ = ROS_STATE::INIT;
+  exploration_result_ = -1;
 
   if (!first_init) return;  // Skip timer/sub/pub creation on re-init (episode reset)
+
+  /* ROS2 Publisher */
+  ros_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/state", 10);
+  expl_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/expl_state", 10);
+  action_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/habitat/plan_action", 10);
+  expl_result_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/expl_result", 10);
+  robot_marker_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("/robot", 10);
+
+  synchronous_ = node_->get_parameter_or("synchronous_steps", false);
+  if (synchronous_) {
+    step_service_ = node_->create_service<Step>("plan_step",
+        std::bind(&ExplorationFSM::planStep, this, std::placeholders::_1, std::placeholders::_2));
+    return;
+  }
 
   /* ROS2 Timer */
   exec_timer_ = node_->create_wall_timer(
@@ -45,13 +62,31 @@ void ExplorationFSM::init(rclcpp::Node::SharedPtr node)
   confidence_threshold_sub_ = node_->create_subscription<std_msgs::msg::Float64>(
       "/detector/confidence_threshold", 10,
       std::bind(&ExplorationFSM::confidenceThresholdCallback, this, std::placeholders::_1));
+}
 
-  /* ROS2 Publisher */
-  ros_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/state", 10);
-  expl_state_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/expl_state", 10);
-  action_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/habitat/plan_action", 10);
-  expl_result_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ros/expl_result", 10);
-  robot_marker_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("/robot", 10);
+// Shared by the topic-based FSM and the synchronous simulation service.
+void ExplorationFSM::advancePlanner()
+{
+  fd_->start_pt_ = fd_->odom_pos_;
+  fd_->start_yaw_(0) = fd_->odom_yaw_;
+  if (fd_->init_action_count_ < 26) {
+    const int n = fd_->init_action_count_++;
+    fd_->newest_action_ = n == 0 ? ACTION::TURN_DOWN :
+                         n == 13 ? ACTION::TURN_UP : ACTION::TURN_LEFT;
+    updateFrontierAndObject();
+    state_ = ROS_STATE::PUB_ACTION;
+    return;
+  }
+  fd_->final_result_ = callActionPlanner();
+  std_msgs::msg::Int32 msg;
+  msg.data = fd_->final_result_;
+  expl_state_pub_->publish(msg);
+  if (fd_->final_result_ == FINAL_RESULT::EXPLORE || fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT)
+    state_ = ROS_STATE::PUB_ACTION;
+  else {
+    state_ = ROS_STATE::FINISH;
+    fd_->newest_action_ = ACTION::STOP;
+  }
 }
 
 // FSM between ROS and Habitat for action planning and execution
@@ -63,10 +98,11 @@ void ExplorationFSM::FSMCallback()
   ros_state_pub_->publish(ros_state_msg);
   switch (state_) {
     case ROS_STATE::INIT: {
-      // Wait for odometry and target confidence threshold
-      if (!fd_->have_odom_ || !fd_->have_confidence_) {
+      // A new depth/pose subscription might still be discovering the publisher.
+      if (!fd_->have_odom_ || !fd_->have_confidence_ ||
+          !expl_manager_->sdf_map_->rosInterface().hasIntegratedMap()) {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-            "No odom || No target confidence threshold.");
+            "Waiting for odometry, target confidence and an updated map.");
         exec_timer_->reset();
         return;
       }
@@ -95,41 +131,7 @@ void ExplorationFSM::FSMCallback()
     }
 
     case ROS_STATE::PLAN_ACTION: {
-      // Initial action sequence: perform orientation calibration turns
-      if (fd_->init_action_count_ < 1 + 12 + 1 + 12) {
-        if (fd_->init_action_count_ < 1)
-          fd_->newest_action_ = ACTION::TURN_DOWN;
-        else if (fd_->init_action_count_ < 1 + 12)
-          fd_->newest_action_ = ACTION::TURN_LEFT;
-        else if (fd_->init_action_count_ < 1 + 12 + 1)
-          fd_->newest_action_ = ACTION::TURN_UP;
-        else
-          fd_->newest_action_ = ACTION::TURN_LEFT;
-        RCLCPP_WARN(node_->get_logger(), "Init Mode Process -----> (%d/26)", fd_->init_action_count_);
-        fd_->init_action_count_++;
-        transitState(ROS_STATE::PUB_ACTION, "FSM");
-        updateFrontierAndObject();
-      }
-      else {
-        // Main planning phase: determine robot pose and call action planner
-        fd_->start_pt_ = fd_->odom_pos_;
-        fd_->start_yaw_(0) = fd_->odom_yaw_;
-
-        auto t1 = node_->get_clock()->now();
-        fd_->final_result_ = callActionPlanner();
-        double call_action_planner_time = (node_->get_clock()->now() - t1).seconds();
-        RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 10000,
-            "[Calculating Time] Planning process time = %.3f s", call_action_planner_time);
-
-        std_msgs::msg::Int32 expl_state_msg;
-        expl_state_msg.data = fd_->final_result_;
-        expl_state_pub_->publish(expl_state_msg);
-        if (fd_->final_result_ == FINAL_RESULT::EXPLORE ||
-            fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT)
-          transitState(ROS_STATE::PUB_ACTION, "FSM");
-        else
-          transitState(ROS_STATE::FINISH, "FSM");
-      }
+      advancePlanner();
       visualize();
       break;
     }
@@ -171,32 +173,33 @@ int ExplorationFSM::callActionPlanner()
   double current_yaw = fd_->start_yaw_(0);
   fd_->last_start_pos_ = fd_->start_pt_;
 
-  // Reach the object - check if close enough to target object
+  const int last_action = fd_->newest_action_;
+  const bool blocked = !fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() < stucking_distance &&
+      last_action == ACTION::MOVE_FORWARD;
+
   if (fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
-      (current_pos - expl_manager_->ed_->next_pos_).norm() < reach_distance) {
-    RCLCPP_ERROR(node_->get_logger(), "Reach the object successfully!!!");
-    final_res = FINAL_RESULT::REACH_OBJECT;
-    return final_res;
+      (current_pos - expl_manager_->ed_->next_pos_).norm() <
+          (blocked ? soft_reach_distance : reach_distance)) {
+    // A depth-clipped direction has no measured cluster at which to stop.
+    if (expl_manager_->ed_->target_cluster_ >= 0) {
+      RCLCPP_INFO(node_->get_logger(), "Reached the current object approach point");
+      return FINAL_RESULT::REACH_OBJECT;
+    }
+    RCLCPP_INFO(node_->get_logger(), "Reached a depth limit, replanning from the new view");
+    fd_->replan_flag_ = true;
   }
 
   /*******  Escape-from-stuck logic START *******/
-  // Detect if robot is stuck and initiate escape sequence
-  int last_action = fd_->newest_action_;
-  if (!fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() < stucking_distance &&
-      last_action == ACTION::MOVE_FORWARD) {
-    if (fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
-        (current_pos - expl_manager_->ed_->next_pos_).norm() < soft_reach_distance) {
-      RCLCPP_ERROR(node_->get_logger(), "Reach the object successfully!!!");
-      final_res = FINAL_RESULT::REACH_OBJECT;
-      return final_res;
-    }
-
+  if (blocked) {
+    // A forward command on this path just failed. After an escape turn or
+    // translation, keep the new plan instead of restoring the blocked path.
+    expl_manager_->ed_->next_best_path_.clear();
     bool past_stucking_flag = false;
     for (auto stucking_point : fd_->stucking_points_) {
       Vector2d stucking_pos = Vector2d(stucking_point(0), stucking_point(1));
       double stucking_yaw = stucking_point(2);
       if ((stucking_pos - current_pos).norm() < stucking_distance &&
-          fabs(stucking_yaw - current_yaw) < FSMConstants::ACTION_ANGLE) {
+          std::cos(stucking_yaw - current_yaw) > std::cos(FSMConstants::ACTION_ANGLE)) {
         past_stucking_flag = true;
         RCLCPP_ERROR(node_->get_logger(), "Still stuck at the same place");
         break;
@@ -275,12 +278,12 @@ int ExplorationFSM::callActionPlanner()
   else if (fd_->final_result_ == FINAL_RESULT::EXPLORE && !frontier_change_flag)
     fd_->replan_flag_ = false;
 
-  expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0));
+  expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, current_yaw);
 
   if (expl_res != EXPL_RESULT::EXPLORATION) {
     fd_->replan_flag_ = true;
   }
-  if (expl_res == EXPL_RESULT::EXPLORATION && !fd_->replan_flag_) {
+  if (expl_res == EXPL_RESULT::EXPLORATION && !fd_->replan_flag_ && !last_next_best_path.empty()) {
     expl_manager_->ed_->next_best_path_ = last_next_best_path;
     expl_manager_->ed_->next_pos_ = last_next_pos;
     fd_->replan_flag_ = true;
@@ -289,6 +292,7 @@ int ExplorationFSM::callActionPlanner()
 
   // Publish exploration result to monitor
   std_msgs::msg::Int32 expl_result_msg;
+  exploration_result_ = expl_res;
   expl_result_msg.data = expl_res;
   expl_result_pub_->publish(expl_result_msg);
 
@@ -303,7 +307,7 @@ int ExplorationFSM::callActionPlanner()
 
   if (final_res == FINAL_RESULT::NO_FRONTIER || expl_manager_->ed_->next_best_path_.empty()) {
     RCLCPP_WARN(node_->get_logger(), "No (passable) frontier");
-    return final_res;
+    return FINAL_RESULT::NO_FRONTIER;
   }
 
   Eigen::Vector2d end_pos = expl_manager_->ed_->next_pos_;
@@ -473,23 +477,15 @@ double ExplorationFSM::computeActionTotalCost(const Vector2d& current_pos, doubl
 // Returns higher cost for paths that go too close to obstacles
 double ExplorationFSM::computeActionSafetyCost(const Vector2d& current_pos, const Vector2d& step)
 {
-  const double min_safe_distance = FSMConstants::MIN_SAFE_DISTANCE;
-  const double sample_num = FSMConstants::SAMPLE_NUM;
+  if (step.norm() < 1e-9)
+    return 0.0;
 
-  Vector2d dir = step;
-  double len = dir.norm();
-  dir.normalize();
-
-  double safety_cost = 0.0;
-  for (double l = len / sample_num; l < len; l += len / sample_num) {
-    Vector2d ckpt = current_pos + l * dir;
-    Vector2d grad;
-    double dist_to_occ = expl_manager_->sdf_map_->getDistWithGrad(ckpt, grad);
-    if (dist_to_occ < min_safe_distance)
-      safety_cost += 1 / (dist_to_occ + 1e-2);
-  }
-
-  return safety_cost;
+  return stepSafetyCost<FSMConstants::SAMPLE_NUM>(FSMConstants::MIN_SAFE_DISTANCE,
+      [&](double fraction) {
+        Eigen::Vector2d gradient;
+        const Eigen::Vector2d position = current_pos + fraction * step;
+        return expl_manager_->sdf_map_->getDistWithGrad(position, gradient);
+      });
 }
 
 // Decide whether to turn or move forward based on yaw difference
@@ -594,11 +590,11 @@ bool ExplorationFSM::updateFrontierAndObject()
   auto frt_map = expl_manager_->frontier_map2d_;
   auto obj_map = expl_manager_->object_map2d_;
   auto ed = expl_manager_->ed_;
-  Eigen::Vector2d start_pos2d = Eigen::Vector2d(fd_->start_pt_(0), fd_->start_pt_(1));
+  const Eigen::Vector2d sensor_pos = fd_->odom_pos_.head<2>();
 
   change_flag = frt_map->isAnyFrontierChanged();
   frt_map->searchFrontiers();
-  change_flag |= frt_map->dormantSeenFrontiers(start_pos2d, fd_->start_yaw_(0));
+  change_flag |= frt_map->dormantSeenFrontiers(sensor_pos, fd_->odom_yaw_);
   frt_map->getFrontiers(ed->frontiers_, ed->frontier_averages_);
   frt_map->getDormantFrontiers(ed->dormant_frontiers_, ed->dormant_frontier_averages_);
   obj_map->getObjects(ed->objects_, ed->object_averages_, ed->object_labels_);
@@ -639,27 +635,15 @@ void ExplorationFSM::triggerCallback(const geometry_msgs::msg::PoseStamped::Shar
 // Receive robot odometry and update traveled path + marker
 void ExplorationFSM::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
-  fd_->odom_pos_(0) = msg->pose.pose.position.x;
-  fd_->odom_pos_(1) = msg->pose.pose.position.y;
-  fd_->odom_pos_(2) = msg->pose.pose.position.z;
-
-  fd_->odom_orient_.w() = msg->pose.pose.orientation.w;
-  fd_->odom_orient_.x() = msg->pose.pose.orientation.x;
-  fd_->odom_orient_.y() = msg->pose.pose.orientation.y;
-  fd_->odom_orient_.z() = msg->pose.pose.orientation.z;
-
-  Eigen::Vector3d rot_x = fd_->odom_orient_.toRotationMatrix().block<3, 1>(0, 0);
-  fd_->odom_yaw_ = atan2(rot_x(1), rot_x(0));
-
-  fd_->have_odom_ = true;
-
+  if (!fd_->updateOdometry(*msg, *expl_manager_->sdf_map_))
+    return;
   Vector2d odom_pos2d = Vector2d(fd_->odom_pos_(0), fd_->odom_pos_(1));
   if (fd_->traveled_path_.empty())
     fd_->traveled_path_.push_back(odom_pos2d);
   else if ((fd_->traveled_path_.back() - odom_pos2d).norm() > 1e-2)
     fd_->traveled_path_.push_back(odom_pos2d);
 
-  publishRobotMarker();
+  if (robot_marker_pub_->get_subscription_count()) publishRobotMarker();
 }
 
 void ExplorationFSM::publishRobotMarker()
@@ -736,7 +720,7 @@ void ExplorationFSM::publishRobotMarker()
 
 void ExplorationFSM::confidenceThresholdCallback(const std_msgs::msg::Float64::SharedPtr msg)
 {
-  if (fd_->have_confidence_)
+  if (!std::isfinite(msg->data) || msg->data < 0.0 || msg->data > 1.0)
     return;
   fd_->have_confidence_ = true;
   expl_manager_->sdf_map_->object_map2d_->setConfidenceThreshold(msg->data);

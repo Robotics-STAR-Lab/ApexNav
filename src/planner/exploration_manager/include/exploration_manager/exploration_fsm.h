@@ -12,6 +12,8 @@
 
 // ROS2 core
 #include <rclcpp/rclcpp.hpp>
+#include <plan_env/srv/plan_step.hpp>
+#include <unordered_set>
 
 // ROS2 message types
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -57,7 +59,7 @@ constexpr double TARGET_WEIGHT = 150.0;
 constexpr double TARGET_CLOSE_WEIGHT_1 = 2000.0;  // penalize moving away
 constexpr double TARGET_CLOSE_WEIGHT_2 = 200.0;   // encourage moving closer
 constexpr double SAFETY_WEIGHT = 1.0;
-constexpr double SAMPLE_NUM = 10.0;  // samples along a step for safety cost
+constexpr int SAMPLE_NUM = 10;  // samples along a step for safety cost
 
 // Visualization / robot marker
 constexpr double VIS_SCALE_FACTOR = 1.8;  // multiply by map resolution
@@ -98,6 +100,16 @@ private:
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr expl_state_pub_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr expl_result_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr robot_marker_pub_;
+
+  using Step = plan_env::srv::PlanStep;
+  rclcpp::Service<Step>::SharedPtr step_service_;
+  std::unordered_set<uint64_t> retired_episodes_;
+  Step::Request::ConstSharedPtr last_request_;
+  Step::Response last_step_;
+  bool synchronous_ = false;
+  int exploration_result_ = -1;
+  void planStep(const Step::Request::SharedPtr request, Step::Response::SharedPtr response);
+  void advancePlanner();
 
   /* Action Planner */
   int callActionPlanner();

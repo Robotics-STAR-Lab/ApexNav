@@ -35,6 +35,7 @@ public:
 class MPC {
 public:
   Eigen::Vector2d calCmd(const std::vector<Eigen::Vector3d>& _xref);
+  void reset();
   void setOdom(const Eigen::Vector4d& car_state);
 
 private:
@@ -43,7 +44,7 @@ private:
   double du_th = 0.1;
   double dt = 0.2;
   int T = 5;
-  int delay_num;
+  int delay_num = 0;
   int max_iter = 3;
   vector<double> Q = { 10, 10, 2.5, 0.5 };
   vector<double> R = { 0.01, 0.01 };
@@ -60,7 +61,7 @@ private:
   Eigen::MatrixXd A;
   Eigen::MatrixXd B;
   Eigen::VectorXd C;
-  MPCState xbar[500];
+  std::vector<MPCState> xbar;
   Eigen::MatrixXd xref;
   Eigen::MatrixXd dref;
   Eigen::MatrixXd output;
@@ -68,7 +69,7 @@ private:
   std::vector<Eigen::Vector2d> output_buff;
 
   // control data
-  bool has_odom;
+  bool has_odom = false;
   bool receive_traj_ = false;
   double tolerance = 0.1;
   double traj_duration_;
@@ -77,7 +78,7 @@ private:
   MPCState now_state;
 
   // ros interface
-  rclcpp::Node::SharedPtr node_;
+  rclcpp::Clock::SharedPtr clock_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr predict_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr ref_pub_;
@@ -88,11 +89,11 @@ private:
   void stateTrans(MPCState& s, double v, double yaw_dot);
   void predictMotion(void);
   void predictMotion(MPCState* b);
-  void solveMPCV();
+  bool solveMPCV();
   void getCmd();
 
   // utils
-  MPCState xopt[500];
+  std::vector<MPCState> xopt;
   void normlize_theta(double& th)
   {
     while (th > M_PI) th -= M_PI * 2;
@@ -131,7 +132,7 @@ private:
     double sc = 0.2;
     visualization_msgs::msg::Marker sphere, line_strip;
     sphere.header.frame_id = line_strip.header.frame_id = "world";
-    sphere.header.stamp = line_strip.header.stamp = node_->get_clock()->now();
+    sphere.header.stamp = line_strip.header.stamp = clock_->now();
     sphere.type = visualization_msgs::msg::Marker::SPHERE_LIST;
     line_strip.type = visualization_msgs::msg::Marker::LINE_STRIP;
     sphere.action = line_strip.action = visualization_msgs::msg::Marker::ADD;
@@ -164,7 +165,7 @@ private:
     double sc = 0.2;
     visualization_msgs::msg::Marker sphere, line_strip;
     sphere.header.frame_id = line_strip.header.frame_id = "world";
-    sphere.header.stamp = line_strip.header.stamp = node_->get_clock()->now();
+    sphere.header.stamp = line_strip.header.stamp = clock_->now();
     sphere.type = visualization_msgs::msg::Marker::SPHERE_LIST;
     line_strip.type = visualization_msgs::msg::Marker::LINE_STRIP;
     sphere.action = line_strip.action = visualization_msgs::msg::Marker::ADD;

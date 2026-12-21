@@ -364,8 +364,8 @@ Eigen::Vector4d PlanningVisualization::getColor(const double& h, double alpha)
     h1 = 0.0;
   }
 
-  double lambda;
-  Eigen::Vector4d color1, color2;
+  double lambda = 0.0;
+  Eigen::Vector4d color1 = Eigen::Vector4d::Zero(), color2 = Eigen::Vector4d::Zero();
   if (h1 >= -1e-4 && h1 < 1.0 / 6) {
     lambda = (h1 - 0.0) * 6;
     color1 = Eigen::Vector4d(1, 0, 0, 1);

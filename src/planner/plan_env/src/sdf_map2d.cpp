@@ -14,7 +14,10 @@
 #include <plan_env/sdf_map2d.h>
 #include <plan_env/map_ros.h>
 #include <plan_env/object_map2d.h>
+#include <cmath>
+#include <limits>
 #include <plan_env/value_map2d.h>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace apexnav_planner {
@@ -63,12 +66,25 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
   node->get_parameter("sdf_map.signed_dist", mp_->signed_dist_);
   mp_->default_dist_ = 0.0;
 
+  if (!std::isfinite(mp_->resolution_) || !std::isfinite(x_size) || !std::isfinite(y_size) ||
+      mp_->resolution_ <= 0.0 || x_size <= 0.0 || y_size <= 0.0) {
+    RCLCPP_FATAL(node->get_logger(), "Invalid map geometry parameters");
+    throw std::invalid_argument("sdf_map resolution and dimensions must be positive finite values");
+  }
+
   // Calculate map boundaries and resolution parameters
+  if (!std::isfinite(mp_->local_bound_) || mp_->local_bound_ < 0.0)
+    mp_->local_bound_ = mp_->resolution_;
   mp_->local_bound_ = max(mp_->resolution_, mp_->local_bound_);
   mp_->resolution_inv_ = 1 / mp_->resolution_;
   mp_->map_origin_ = Eigen::Vector2d(-x_size / 2.0, -y_size / 2.0);
   mp_->map_size_ = Eigen::Vector2d(x_size, y_size);
-  for (int i = 0; i < 2; ++i) mp_->map_voxel_num_(i) = ceil(mp_->map_size_(i) / mp_->resolution_);
+  const double columns = std::ceil(x_size / mp_->resolution_);
+  const double rows = std::ceil(y_size / mp_->resolution_);
+  if (columns < 2 || rows < 2 || !std::isfinite(columns * rows) ||
+      columns * rows > std::numeric_limits<int>::max())
+    throw std::invalid_argument("Grid dimensions exceed the supported map index range");
+  mp_->map_voxel_num_ = Eigen::Vector2i(static_cast<int>(columns), static_cast<int>(rows));
   mp_->map_min_boundary_ = mp_->map_origin_;
   mp_->map_max_boundary_ = mp_->map_origin_ + mp_->map_size_;
 
@@ -99,6 +115,23 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
   node->get_parameter("sdf_map.p_occ", mp_->p_occ_);
   node->get_parameter("sdf_map.max_ray_length", mp_->max_ray_length_);
 
+  if (!std::isfinite(mp_->obstacles_inflation_) || mp_->obstacles_inflation_ < 0.0)
+    mp_->obstacles_inflation_ = 0.0;
+  auto clamp_probability = [](double value, double fallback) {
+    return (value > 0.0 && value < 1.0) ? value : fallback;
+  };
+  mp_->p_hit_ = clamp_probability(mp_->p_hit_, 0.70);
+  mp_->p_miss_ = clamp_probability(mp_->p_miss_, 0.35);
+  mp_->p_min_ = clamp_probability(mp_->p_min_, 0.12);
+  mp_->p_max_ = clamp_probability(mp_->p_max_, 0.97);
+  mp_->p_occ_ = clamp_probability(mp_->p_occ_, 0.80);
+  if (mp_->p_min_ >= mp_->p_max_) {
+    mp_->p_min_ = 0.12;
+    mp_->p_max_ = 0.97;
+  }
+  if (!std::isfinite(mp_->max_ray_length_) || mp_->max_ray_length_ <= 0.0)
+    mp_->max_ray_length_ = std::max(mp_->resolution_, 5.0);
+
   // Check if using habitat simulator and override parameters if necessary
   bool is_real_world = false;
   if (!node->has_parameter("is_real_world")) {
@@ -116,12 +149,12 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
     }
     node->get_parameter("habitat.simulator.agents.main_agent.sim_sensors.depth_sensor.max_depth", habitat_max_depth);
     node->get_parameter("habitat.simulator.agents.main_agent.radius", agent_radius);
-    if (habitat_max_depth != -1.0) {
+    if (std::isfinite(habitat_max_depth) && habitat_max_depth > 1e-3) {
       mp_->max_ray_length_ = habitat_max_depth - 1e-3;
       RCLCPP_WARN(node->get_logger(),
           "Using habitat simulator params, set max_ray_length_ = %.2f m", mp_->max_ray_length_);
     }
-    if (agent_radius != -1.0) {
+    if (std::isfinite(agent_radius) && agent_radius >= 0.0) {
       mp_->obstacles_inflation_ = agent_radius;
       RCLCPP_WARN(node->get_logger(), "Using habitat simulator params, set obstacles_inflation_ = %.2f m",
           mp_->obstacles_inflation_);
@@ -146,7 +179,7 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
   md_->count_hit_and_miss_ = vector<short>(mp_->buffer_size_, 0);
   md_->count_hit_ = vector<short>(mp_->buffer_size_, 0);
   md_->count_miss_ = vector<short>(mp_->buffer_size_, 0);
-  md_->flag_rayend_ = vector<char>(mp_->buffer_size_, -1);
+  md_->flag_rayend_ = vector<uint32_t>(mp_->buffer_size_, 0);
   md_->distance_buffer_neg_ = vector<double>(mp_->buffer_size_, mp_->default_dist_);
   md_->distance_buffer_ = vector<double>(mp_->buffer_size_, mp_->default_dist_);
   md_->tmp_buffer_ = vector<double>(mp_->buffer_size_, 0);
@@ -172,6 +205,8 @@ void SDFMap2D::initMap(rclcpp::Node::SharedPtr node)
 
 void SDFMap2D::setCacheOccupancy(const int& adr, const int& occ)
 {
+  if (adr < 0 || adr >= mp_->buffer_size_)
+    return;
   // Add to update queue if this voxel is being visited for the first time
   if (md_->count_hit_[adr] == 0 && md_->count_miss_[adr] == 0)
     md_->cache_voxel_.push(adr);
@@ -185,6 +220,8 @@ void SDFMap2D::setCacheOccupancy(const int& adr, const int& occ)
 
 void SDFMap2D::inputVirtualGround(const pcl::PointCloud<pcl::PointXY>::Ptr& points)
 {
+  if (!points)
+    return;
   int point_num = points->points.size();
   if (point_num == 0)
     return;
@@ -209,7 +246,7 @@ void SDFMap2D::inputObjectCloud2D(
   object_cluster_ids.clear();
   // Process each detected object and try to associate it with existing clusters
   for (auto detected_object : detected_objects) {
-    if (detected_object.cloud->points.empty())
+    if (!detected_object.cloud || detected_object.cloud->points.empty())
       continue;
 
     int object_cluster_id = object_map2d_->searchSingleObjectCluster(detected_object);
@@ -222,6 +259,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
     const Eigen::Vector3d& camera_pos, vector<Eigen::Vector2i>& free_grids)
 {
   free_grids.clear();
+  if (!points || !camera_pos.allFinite())
+    return;
   int point_num = points->points.size();
   if (point_num == 0)
     return;
@@ -253,6 +292,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
   // First pass: Mark all occupied grids from depth points
   for (int i = 0; i < point_num; ++i) {
     auto& pt = points->points[i];
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y))
+      continue;
     pt_w << pt.x, pt.y;
     int tmp_flag;
     
@@ -283,6 +324,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
   // Second pass: Perform raycasting to mark free space, excluding occupied grids
   for (int i = 0; i < point_num; ++i) {
     auto& pt = points->points[i];
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y))
+      continue;
     pt_w << pt.x, pt.y;
     int tmp_flag;
     
@@ -372,6 +415,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
   md_->local_update_maxd_ = update_maxd;
   posToIndex(md_->local_update_mind_, md_->local_update_min_);
   posToIndex(md_->local_update_maxd_, md_->local_update_max_);
+  boundIndex(md_->local_update_min_);
+  boundIndex(md_->local_update_max_);
   
   // Expand global update boundary to include current update
   for (int k = 0; k < 2; ++k) {
@@ -415,6 +460,8 @@ void SDFMap2D::inputDepthCloud2D(const pcl::PointCloud<pcl::PointXY>::Ptr& point
 void SDFMap2D::setForceOccGrid(const Eigen::Vector2d& pos)
 {
   // Force a grid cell to be occupied (used for debugging or special cases)
+  if (!isInMap(pos))
+    return;
   Eigen::Vector2i idx;
   posToIndex(pos, idx);
   int adr = toAddress(idx);
@@ -425,7 +472,20 @@ Eigen::Vector2d SDFMap2D::closetPointInMap(
     const Eigen::Vector2d& pt, const Eigen::Vector2d& camera_pt)
 {
   // Find the closest point within map boundaries along the ray from camera to point
+  auto clamp_to_map = [&](const Eigen::Vector2d& value) {
+    Eigen::Vector2d result = value;
+    for (int i = 0; i < 2; ++i)
+      result[i] = std::max(mp_->map_min_boundary_[i] + 1e-4,
+          std::min(mp_->map_max_boundary_[i] - 1e-4, result[i]));
+    return result;
+  };
+  if (!camera_pt.allFinite())
+    return mp_->map_origin_ + 0.5 * mp_->map_size_;
+  if (!pt.allFinite())
+    return clamp_to_map(camera_pt);
   Eigen::Vector2d diff = pt - camera_pt;
+  if (diff.squaredNorm() < 1e-12)
+    return clamp_to_map(camera_pt);
   Eigen::Vector2d max_tc = mp_->map_max_boundary_ - camera_pt;
   Eigen::Vector2d min_tc = mp_->map_min_boundary_ - camera_pt;
   double min_t = std::numeric_limits<double>::max();
@@ -441,7 +501,10 @@ Eigen::Vector2d SDFMap2D::closetPointInMap(
         min_t = t2;
     }
   }
-  return camera_pt + (min_t - 1e-3) * diff;
+  if (!std::isfinite(min_t) || min_t == std::numeric_limits<double>::max())
+    return clamp_to_map(camera_pt);
+  Eigen::Vector2d result = camera_pt + std::max(0.0, min_t - 1e-3) * diff;
+  return clamp_to_map(result);
 }
 
 template <typename F_get_val, typename F_set_val>
@@ -572,6 +635,8 @@ void SDFMap2D::clearAndInflateLocalMap()
   for (auto idx : md_->occupancy_need_clear_) {
     inflatePoint(idx, inf_step, inf_pts);
     for (auto& inf_pt : inf_pts) {
+      if (!isInMap(inf_pt))
+        continue;
       int idx_inf = toAddress(inf_pt(0), inf_pt(1));
       if (idx_inf >= 0 && idx_inf < mp_->map_voxel_num_(0) * mp_->map_voxel_num_(1)) {
         md_->occupancy_buffer_inflate_[idx_inf] = 0;
@@ -587,6 +652,8 @@ void SDFMap2D::clearAndInflateLocalMap()
         inflatePoint(Eigen::Vector2i(x, y), inf_step, inf_pts);
 
         for (auto& inf_pt : inf_pts) {
+          if (!isInMap(inf_pt))
+            continue;
           int idx_inf = toAddress(inf_pt(0), inf_pt(1));
           if (idx_inf >= 0 && idx_inf < mp_->map_voxel_num_(0) * mp_->map_voxel_num_(1)) {
             md_->occupancy_buffer_inflate_[idx_inf] = 1;
@@ -607,9 +674,12 @@ double SDFMap2D::getDistWithGrad(const Eigen::Vector2d& pos, Eigen::Vector2d& gr
   Eigen::Vector2d pos_m = pos - 0.5 * mp_->resolution_ * Eigen::Vector2d::Ones();
   Eigen::Vector2i idx;
   posToIndex(pos_m, idx);
+  idx(0) = std::max(0, std::min(idx(0), mp_->map_voxel_num_(0) - 2));
+  idx(1) = std::max(0, std::min(idx(1), mp_->map_voxel_num_(1) - 2));
   Eigen::Vector2d idx_pos, diff;
   indexToPos(idx, idx_pos);
   diff = (pos - idx_pos) * mp_->resolution_inv_;
+  diff = diff.cwiseMax(0.0).cwiseMin(1.0);
 
   // Sample distance values from 2x2 neighborhood
   double values[2][2];

@@ -10,6 +10,7 @@
 #include <tf2/LinearMath/Matrix3x3.h>
 
 #include <cmath>
+#include <limits>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -215,21 +216,39 @@ public:
     B_h << 0, -1, 1, 0;
   }
 
-  inline void minco_plan()
+  inline bool minco_plan()
   {
-    if (!(kinoastar_->has_path_)) {
-      RCLCPP_ERROR(node_->get_logger(), "There is no kinoastar path!!!!!!!!!!!!");
-      return;
+    final_trajes.clear();
+    if (!kinoastar_->has_path_ || kinoastar_->flat_trajs_.empty() ||
+        !std::isfinite(config_.timeResolution_) || config_.timeResolution_ <= 0.0 ||
+        config_.sparseResolution_ <= 0)
+      return false;
+    for (const auto& segment : kinoastar_->flat_trajs_) {
+      double duration = 0.0;
+      for (const auto& point : segment.traj_pts)
+        duration += point[2];
+      if (!std::isfinite(duration) || duration <= 0.0)
+        return false;
     }
     getState();
     visInnerPoints();
 
     optimizer();
+    if (final_trajes.size() != kinoastar_->flat_trajs_.size())
+      return false;
+    for (const auto& trajectory : final_trajes) {
+      if (trajectory.getPieceNum() == 0 || !std::isfinite(trajectory.getTotalDuration()))
+        return false;
+      for (int i = 0; i < trajectory.getPieceNum(); ++i)
+        if (trajectory[i].getDuration() <= 0.0 || !trajectory[i].getCoeffMat().allFinite())
+          return false;
+    }
     visFinalInnerPoints();
     local_trajectory_.traj_id++;
     local_trajectory_.start_time = node_->get_clock()->now();
     local_trajectory_.duration = final_trajes[0].getTotalDuration();
     local_trajectory_.traj = final_trajes[0];
+    return true;
   }
 
   inline void getState()
@@ -258,7 +277,7 @@ public:
       std::vector<Eigen::Vector4d> pts = kino_traj.traj_pts;
       // Time for segment i trajectory (from frontend)
       double initTotalduration = 0.0;
-      for (const auto pt : pts) initTotalduration += pt[2];
+      for (const auto& pt : pts) initTotalduration += pt[2];
 
       // Resegment: round according to time resolution, but at least mintrajNum_ segments
       int piece_nums = std::max(int(initTotalduration / config_.timeResolution_ + 0.5), 2);
@@ -383,6 +402,10 @@ public:
     double cost;
     int result = lbfgs::lbfgs_optimize(
         x, cost, Gcopter::costFunctionCallback, NULL, NULL, this, lbfgs_params);
+    if (result < 0 || !std::isfinite(cost) || !x.allFinite()) {
+      RCLCPP_WARN(node_->get_logger(), "Trajectory optimization failed, result %d", result);
+      return;
+    }
 
     ifprint = false;
     costFunctionCallback(this, x, g);
@@ -471,8 +494,10 @@ public:
 
   static double costFunctionCallback(void* ptr, const Eigen::VectorXd& x, Eigen::VectorXd& g)
   {
-    if (x.norm() > 1e4)
-      return inf;
+    if (!x.allFinite() || x.norm() > 1e4) {
+      g.setZero();
+      return std::numeric_limits<double>::infinity();
+    }
 
     Gcopter& obj = *(Gcopter*)ptr;
     obj.iter_num_ += 1;

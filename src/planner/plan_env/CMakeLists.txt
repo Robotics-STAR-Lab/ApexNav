@@ -31,7 +31,8 @@ find_package(OpenCV REQUIRED)
 # 메시지 파일 생성
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MultipleMasksWithConfidence.msg"
-  DEPENDENCIES std_msgs sensor_msgs
+  "srv/PlanStep.srv"
+  DEPENDENCIES std_msgs sensor_msgs nav_msgs
 )
 
 # Include 디렉토리 설정
@@ -112,5 +113,12 @@ ament_export_dependencies(
   tf2
   tf2_ros
 )
+
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(object_evidence_test test/object_evidence.cpp)
+  target_include_directories(object_evidence_test PRIVATE include)
+  add_test(NAME object_evidence COMMAND object_evidence_test)
+endif()
 
 ament_package()

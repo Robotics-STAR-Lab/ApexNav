@@ -19,6 +19,7 @@ find_package(rosidl_default_generators REQUIRED)
 # 서비스 파일 생성
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SolveMTSP.srv"
+  "srv/SolveTour.srv"
   DEPENDENCIES std_msgs
 )
 
@@ -40,7 +41,6 @@ target_link_libraries(lkh_mtsp_solver_lib m)
 
 # 실행 파일 생성
 add_executable(tsp_node
-  ${SRCS}
   src2/tsp_node.cpp
 )
 target_include_directories(tsp_node PUBLIC

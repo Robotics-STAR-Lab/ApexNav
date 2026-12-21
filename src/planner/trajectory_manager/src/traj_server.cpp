@@ -11,6 +11,9 @@
 #include "controller/mpc.h"
 
 #include <chrono>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 #include <functional>
 
 using namespace std;
@@ -80,9 +83,9 @@ public:
 
   void initMPC()
   {
-    if (mpc_N_ <= 0 || mpc_dt_ <= 0.0) {
+    if (mpc_N_ < 3 || mpc_N_ > 500 || !std::isfinite(mpc_dt_) || mpc_dt_ <= 0.0) {
       RCLCPP_ERROR(this->get_logger(), "[traj_server] Wrong MPC parameters!");
-      return;
+      throw std::invalid_argument("Invalid MPC configuration");
     }
     mpc_controller_.reset(new MPC);
     mpc_controller_->init(this->shared_from_this());
@@ -148,13 +151,36 @@ public:
 
   void polyTrajCallback(const trajectory_manager::msg::PolyTraj::SharedPtr msg)
   {
+    if (msg->start_time.sec < 0 || msg->start_time.nanosec >= 1000000000u) {
+      RCLCPP_ERROR(this->get_logger(), "[traj_server] Invalid trajectory start time");
+      return;
+    }
     if (msg->order != 7) {
       RCLCPP_ERROR(this->get_logger(), "[traj_server] Only support trajectory order equals 7 now!");
       return;
     }
 
-    if (msg->duration.size() * (msg->order + 1) != msg->coef_x.size()) {
+    const std::size_t expected_coefficients = msg->duration.size() * (msg->order + 1);
+    if (msg->duration.empty() || expected_coefficients != msg->coef_x.size() ||
+        expected_coefficients != msg->coef_y.size() || expected_coefficients != msg->coef_z.size()) {
       RCLCPP_ERROR(this->get_logger(), "[traj_server] WRONG trajectory parameters, ");
+      return;
+    }
+
+    for (double duration : msg->duration) {
+      if (!std::isfinite(duration) || duration <= 0.0) {
+        RCLCPP_ERROR(this->get_logger(), "[traj_server] Trajectory durations must be finite and positive");
+        return;
+      }
+    }
+    const auto finite_coefficients = [](const auto& values) {
+      return std::all_of(values.begin(), values.end(), [](double value) {
+        return std::isfinite(value);
+      });
+    };
+    if (!finite_coefficients(msg->coef_x) || !finite_coefficients(msg->coef_y) ||
+        !finite_coefficients(msg->coef_z)) {
+      RCLCPP_ERROR(this->get_logger(), "[traj_server] Trajectory coefficients must be finite");
       return;
     }
 
@@ -180,6 +206,9 @@ public:
     start_time_ = rclcpp::Time(msg->start_time);
     traj_duration_ = traj_->getTotalDuration();
     traj_id_ = msg->traj_id;
+    if (init_cmd_timer_)
+      init_cmd_timer_->cancel();
+    has_target_angle_ = false;
     receive_traj_ = true;
 
     RCLCPP_INFO(this->get_logger(),
@@ -202,6 +231,14 @@ public:
     odom_linear_vel_(1) = msg->twist.twist.linear.y;
     odom_linear_vel_(2) = msg->twist.twist.linear.z;
 
+    if (!odom_pos_.allFinite() || !odom_linear_vel_.allFinite() ||
+        !std::isfinite(odom_orient_.norm()) || odom_orient_.norm() < 1e-8) {
+      have_odom_ = false;
+      stopMotion();
+      return;
+    }
+    odom_orient_.normalize();
+    last_odom_time_ = std::chrono::steady_clock::now();
     Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block<3, 1>(0, 0);
     odom_yaw_ = atan2(rot_x(1), rot_x(0));
     have_odom_ = true;
@@ -213,14 +250,27 @@ public:
   void stopCallback(const std_msgs::msg::Empty::SharedPtr msg)
   {
     (void)msg;
-    // Immediate emergency stop
-    rclcpp::Time time_now = this->get_clock()->now();
-    double t_stop = (time_now - start_time_).seconds();
-    traj_duration_ = min(t_stop, traj_duration_);
+    stopMotion();
+  }
+
+  void stopMotion()
+  {
+    if (init_cmd_timer_)
+      init_cmd_timer_->cancel();
+    receive_traj_ = false;
+    has_target_angle_ = false;
+    mpc_controller_->reset();
+    vel_cmd_pub_->publish(geometry_msgs::msg::Twist());
   }
 
   void targetAngleCallback(const std_msgs::msg::Float32::SharedPtr msg)
   {
+    if (!std::isfinite(msg->data))
+      return;
+    if (init_cmd_timer_)
+      init_cmd_timer_->cancel();
+    receive_traj_ = false;
+    mpc_controller_->reset();
     target_yaw_ = msg->data;
     has_target_angle_ = true;
     rotation_start_time_ = this->get_clock()->now();
@@ -237,29 +287,27 @@ public:
 
   void cmdCallBack()
   {
-    // Check for rotate-to-target-angle task
-    if (has_target_angle_) {
-      executeRotationToTarget();
+    if (have_odom_ && std::chrono::steady_clock::now() - last_odom_time_ > 500ms) {
+      have_odom_ = false;
+      stopMotion();
       return;
     }
-
-    if (!receive_traj_) {
+    if (!have_odom_ || (!receive_traj_ && !has_target_angle_))
+      return;
+    if (has_target_angle_) {
+      executeRotationToTarget();
       return;
     }
 
     rclcpp::Time current_time = this->get_clock()->now();
     double elapsed_time = (current_time - start_time_).seconds();
 
-    if (elapsed_time < 0)
-      return;  // Wait for start time to pass
-
-    if (elapsed_time > traj_duration_) {
-      // Trajectory finished, stop publishing
-      geometry_msgs::msg::Twist twist_msg;
-      twist_msg.linear.x = 0.0;
-      twist_msg.angular.z = 0.0;
-      vel_cmd_pub_->publish(twist_msg);  // Publish zero velocity
-      receive_traj_ = false;             // Reset flag so that no more commands are published
+    if (elapsed_time < 0) {
+      vel_cmd_pub_->publish(geometry_msgs::msg::Twist());
+      return;
+    }
+    if (elapsed_time >= traj_duration_) {
+      stopMotion();
       return;
     }
 
@@ -287,12 +335,16 @@ public:
         Eigen::Vector4d(odom_pos_(0), odom_pos_(1), odom_yaw_, odom_linear_vel_.head(2).norm()));
     cmd = mpc_controller_->calCmd(xref_);
     geometry_msgs::msg::Twist twist_msg;
-    twist_msg.linear.x = cmd(0);
+    if (!cmd.allFinite()) {
+      stopMotion();
+      return;
+    }
+    twist_msg.linear.x = std::clamp(cmd(0), 0.0, max_correction_vel_);
     twist_msg.linear.y = 0.0;
     twist_msg.linear.z = 0.0;
     twist_msg.angular.x = 0.0;
     twist_msg.angular.y = 0.0;
-    twist_msg.angular.z = cmd(1);
+    twist_msg.angular.z = std::clamp(cmd(1), -max_correction_omega_, max_correction_omega_);
     vel_cmd_pub_->publish(twist_msg);
 
     // Publish current desired pose
@@ -422,6 +474,7 @@ private:
   rclcpp::Time start_time_;
   double traj_duration_;
   int traj_id_;
+  std::chrono::steady_clock::time_point last_odom_time_;
   bool receive_traj_;
 
   bool use_mpc_ = true;

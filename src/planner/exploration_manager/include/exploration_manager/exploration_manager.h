@@ -3,6 +3,7 @@
 
 // Third-party libraries
 #include <Eigen/Eigen>
+#include <exploration_manager/frontier_costs.h>
 #include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -17,7 +18,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 // LKH MTSP solver service
-#include <lkh_mtsp_solver/srv/solve_mtsp.hpp>
+#include <lkh_mtsp_solver/srv/solve_tour.hpp>
 
 // Plan environment
 #include <plan_env/frontier_map2d.h>
@@ -41,23 +42,6 @@ class Gcopter;
 class KinoAstar;
 struct ExplorationParam;
 struct ExplorationData;
-
-struct SemanticFrontier {
-  Vector2d position;      ///< 2D position of the frontier
-  double semantic_value;  ///< Semantic value at the frontier location
-  double path_length;     ///< Path length to reach this frontier
-  vector<Vector2d> path;  ///< Complete path to the frontier
-
-  bool operator<(const SemanticFrontier& other) const
-  {
-    if (fabs(semantic_value - other.semantic_value) < 1e-4) {
-      // If semantic values are equal, sort by path length (ascending)
-      return path_length < other.path_length;
-    }
-    // Otherwise, sort by semantic value (descending)
-    return semantic_value > other.semantic_value;
-  }
-};
 
 enum EXPL_RESULT {
   EXPLORATION,               ///< Normal exploration mode
@@ -106,8 +90,8 @@ private:
       Vector2d& next_best_pos, vector<Vector2d>& next_best_path);
   void hybridExplorePolicy(Vector2d cur_pos, vector<Vector2d> frontiers, Vector2d& next_best_pos,
       vector<Vector2d>& next_best_path);
-  void findTSPTourPolicy(Vector2d cur_pos, vector<Vector2d> frontiers, Vector2d& next_best_pos,
-      vector<Vector2d>& next_best_path);
+  void findTSPTourPolicy(const Vector2d& cur_pos, vector<SemanticFrontier> routes,
+      Vector2d& next_best_pos, vector<Vector2d>& next_best_path);
 
   // Path Search Utils
   bool searchObjectPath(const Vector3d& start,
@@ -128,14 +112,11 @@ private:
       std::vector<Eigen::Vector2d>& refined_path, const std::string& debug_msg);
 
   // TSP Optimization Methods
-  void computeATSPTour(
-      const Vector2d& cur_pos, const vector<Vector2d>& frontiers, vector<int>& indices);
-  void computeATSPCostMatrix(
-      const Vector2d& cur_pos, const vector<Vector2d>& frontiers, Eigen::MatrixXd& cost_matrix);
+  void computeATSPTour(const vector<SemanticFrontier>& frontiers, vector<int>& indices);
   double computePathCost(const Vector2d& pos1, const Vector2d& pos2);
   vector<Vector2i> allNeighbors(const Eigen::Vector2i& idx, int grid_radius);
 
-  rclcpp::Client<lkh_mtsp_solver::srv::SolveMTSP>::SharedPtr tsp_client_;  ///< ROS2 service client for TSP solver
+  rclcpp::Client<lkh_mtsp_solver::srv::SolveTour>::SharedPtr tsp_client_;  ///< ROS2 service client for TSP solver
   rclcpp::CallbackGroup::SharedPtr tsp_cb_group_;  ///< Separate callback group for TSP client
   unique_ptr<RayCaster2D> ray_caster2d_;  ///< Ray casting for collision checking
 };
@@ -143,7 +124,6 @@ private:
 inline bool ExplorationManager::searchFrontierPath(const Vector2d& start, const Vector2d& end,
     Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path)
 {
-  path_finder_->reset();
   if (path_finder_->astarSearch(start, end, 0.25, 0.01) == Astar2D::REACH_END) {
     refined_pos = end;
     refined_path = path_finder_->getPath();
@@ -161,7 +141,6 @@ inline bool ExplorationManager::searchObjectPathExtreme(const Vector3d& start,
     return false;  // Error finding nearest point
 
   Vector2d start2d = Vector2d(start(0), start(1));
-  path_finder_->reset();
   if (path_finder_->astarSearch(start2d, object_pose, 0.25, 0.2, Astar2D::SAFETY_MODE::EXTREME) ==
       Astar2D::REACH_END) {
     refined_pos = object_pose;

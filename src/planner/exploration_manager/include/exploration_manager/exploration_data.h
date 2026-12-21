@@ -2,6 +2,8 @@
 #define _EXPL_DATA_H_
 
 #include <Eigen/Eigen>
+#include <nav_msgs/msg/odometry.hpp>
+#include <plan_env/sdf_map2d.h>
 #include <iostream>
 #include <vector>
 #include <trajectory_manager/optimizer.h>
@@ -51,6 +53,29 @@ struct FSMData {
 
     local_pos_ = Eigen::Vector2d(0, 0);
   }
+  // Commit a complete pose and twist only after every component is valid.
+  bool updateOdometry(const nav_msgs::msg::Odometry& msg, apexnav_planner::SDFMap2D& map)
+  {
+    const auto& p = msg.pose.pose.position;
+    const auto& q = msg.pose.pose.orientation;
+    const auto& v = msg.twist.twist.linear;
+    const auto& w = msg.twist.twist.angular;
+    Eigen::Vector3d position(p.x, p.y, p.z), linear(v.x, v.y, v.z), angular(w.x, w.y, w.z);
+    Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+    if (!position.allFinite() || !linear.allFinite() || !angular.allFinite() ||
+        !std::isfinite(rotation.norm()) || rotation.norm() < 1e-8 ||
+        !map.isInMap(Eigen::Vector2d(p.x, p.y)))
+      return false;
+    odom_pos_ = position;
+    odom_vel_ = linear;
+    odom_omega_ = angular;
+    odom_orient_ = rotation.normalized();
+    const Eigen::Vector3d forward = odom_orient_ * Eigen::Vector3d::UnitX();
+    odom_yaw_ = std::atan2(forward.y(), forward.x());
+    have_odom_ = true;
+    return true;
+  }
+
   // FSM data
   bool trigger_, have_odom_, have_confidence_;
   bool have_finished_;
@@ -111,6 +136,7 @@ struct FSMParam {
 };
 
 struct ExplorationData {
+  int target_cluster_ = -1;
   ExplorationData()
   {
     frontiers_.clear();
@@ -129,7 +155,7 @@ struct ExplorationData {
   std::vector<std::vector<Eigen::Vector2d>> objects_;
   std::vector<Eigen::Vector2d> object_averages_;
   std::vector<int> object_labels_;
-  Eigen::Vector2d next_pos_;
+  Eigen::Vector2d next_pos_ = Eigen::Vector2d::Zero();
   Eigen::Vector2d next_local_pos_;  // Local target position along path
   std::vector<Eigen::Vector2d> next_best_path_;
   std::vector<Eigen::Vector2d> tsp_tour_;
@@ -140,7 +166,7 @@ struct ExplorationParam {
   // params
   int policy_mode_;
   double sigma_threshold_, max_to_mean_threshold_, max_to_mean_percentage_;
-  std::string tsp_dir_;
+
 };
 
 }  // namespace apexnav_planner

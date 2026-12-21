@@ -3,10 +3,10 @@ from typing import Optional
 import numpy as np
 import torch
 import torchvision.transforms.functional as F
-import groundingdino.datasets.transforms as T
 from vlm.detector.detections import ObjectDetections
 
-from ..server_wrapper import ServerMixin, host_model, send_request, str_to_image
+from ..clients import GroundingDINOClient as GroundingDINOClient
+from ..server_wrapper import ServerMixin, host_model, str_to_image
 
 try:
     from groundingdino.util.inference import load_model, predict
@@ -26,10 +26,13 @@ class GroundingDINO:
         config_path: str = GROUNDING_DINO_CONFIG,
         weights_path: str = GROUNDING_DINO_WEIGHTS,
         caption: str = CLASSES,
-        device: torch.device = torch.device("cuda"),
+        device: Optional[torch.device] = None,
     ):
+        if device is None:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = str(device)
         self.model = load_model(
-            model_config_path=config_path, model_checkpoint_path=weights_path
+            model_config_path=config_path, model_checkpoint_path=weights_path, device=self.device
         ).to(device)
         self.caption = caption
 
@@ -62,7 +65,6 @@ class GroundingDINO:
             caption_to_use = self.caption
         else:
             caption_to_use = caption
-        print("GroundingDINO is detecting. Caption:", caption_to_use)
         with torch.inference_mode():
             boxes, logits, phrases = predict(
                 model=self.model,
@@ -70,6 +72,7 @@ class GroundingDINO:
                 caption=caption_to_use,
                 box_threshold=box_threshold,
                 text_threshold=text_threshold,
+                device=self.device,
             )
         detections = ObjectDetections(boxes, logits, phrases, image_source=image)
 
@@ -77,28 +80,6 @@ class GroundingDINO:
         # classes = caption_to_use[: -len(" .")].split(" . ")
         # detections.filter_by_class(classes)
 
-        return detections
-
-
-class GroundingDINOClient:
-    def __init__(self, port: int = 12181):
-        self.url = f"http://localhost:{port}/gdino"
-
-    def predict(
-        self,
-        image_numpy: np.ndarray,
-        caption: Optional[str] = "",
-        box_threshold: Optional[float] = 0.35,
-        text_threshold: Optional[float] = 0.25,
-    ) -> ObjectDetections:
-        response = send_request(
-            self.url,
-            image=image_numpy,
-            caption=caption,
-            box_threshold=box_threshold,
-            text_threshold=text_threshold,
-        )
-        detections = ObjectDetections.from_json(response, image_source=image_numpy)
         return detections
 
 

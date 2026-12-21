@@ -10,6 +10,7 @@
  */
 
 #include <plan_env/map_ros.h>
+#include <plan_env/object_evidence.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -126,18 +127,27 @@ void MapROS::init()
   depth_cloud_.reset(new PointCloud3D());
   filtered_depth_cloud2d_.reset(new PointCloud2D());
 
-  // Pre-allocate point cloud vectors for efficiency
-  proj_points_.resize(640 * 480 / (skip_pixel_ * skip_pixel_));
-  depth_cloud_->points.resize(640 * 480 / (skip_pixel_ * skip_pixel_));
+  if (skip_pixel_ < 1 || depth_filter_margin_ < 0 || !std::isfinite(fx_) ||
+      !std::isfinite(fy_) || fx_ <= 0.0 || fy_ <= 0.0 || !std::isfinite(cx_) ||
+      !std::isfinite(cy_) || !std::isfinite(k_depth_scaling_factor_) ||
+      k_depth_scaling_factor_ <= 0.0 || !std::isfinite(depth_filter_maxdist_) ||
+      !std::isfinite(depth_filter_mindist_) || depth_filter_mindist_ < 0.0 ||
+      depth_filter_maxdist_ <= depth_filter_mindist_)
+    throw std::invalid_argument("Invalid camera intrinsics or depth filtering parameters");
+
   proj_points_cnt_ = 0;
   depth_image_.reset(new cv::Mat);
+  camera_pos_.setZero();
+  camera_q_.setIdentity();
 
   // Initialize state flags
   local_updated_ = false;
   esdf_need_update_ = false;
+  map_ready_ = false;
 
   // Setup periodic timers for map updates and visualization
-  esdf_timer_ = node_->create_wall_timer(100ms, std::bind(&MapROS::updateESDFCallback, this));
+  if (!node_->get_parameter_or("synchronous_steps", false))
+    esdf_timer_ = node_->create_wall_timer(100ms, std::bind(&MapROS::updateESDFCallback, this));
   vis_timer_ = node_->create_wall_timer(250ms, std::bind(&MapROS::visCallback, this));
 
   // Setup publishers for map visualization
@@ -166,6 +176,13 @@ void MapROS::init()
   confidence_map_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
       "/grid_map/confidence_map", 10);
 
+  // Initialize object tracking variables
+  continue_over_depth_count_ = -1;
+  itm_score_ = -1.0;
+  map_start_time_ = node_->get_clock()->now();
+  if (node_->get_parameter_or("synchronous_steps", false))
+    return;
+
   // Setup subscribers for object detection and ITM scores
   detected_object_cloud_sub_ = node_->create_subscription<plan_env::msg::MultipleMasksWithConfidence>(
       "/detector/clouds_with_scores", 10,
@@ -185,58 +202,79 @@ void MapROS::init()
       SyncPolicyImagePose(20), *depth_sub_, *pose_sub_);
   sync_image_pose_->registerCallback(
       std::bind(&MapROS::depthPoseCallback, this, std::placeholders::_1, std::placeholders::_2));
-
-  // Initialize object tracking variables
-  continue_over_depth_count_ = -1;
-  itm_score_ = -1.0;
-  map_start_time_ = node_->get_clock()->now();
 }
 
 void MapROS::visCallback()
 {
   // Publish all visualization topics
-  publishOccupied();
-  publishInfOccupied();
-  publishObjectMap();
-  publishUnknown();
-  publishFree();
-  publishValueMap();
+  if (occupied_pub_->get_subscription_count()) publishOccupied();
+  if (occupied_inflate_pub_->get_subscription_count()) publishInfOccupied();
+  if (object_grid_pub_->get_subscription_count()) publishObjectMap();
+  if (unknown_pub_->get_subscription_count()) publishUnknown();
+  if (free_pub_->get_subscription_count()) publishFree();
+  if (value_map_pub_->get_subscription_count()) publishValueMap();
   // publishConfidenceMap();
-  publishESDFMap();
+  if (esdf_pub_->get_subscription_count()) publishESDFMap();
   // publishUpdateRange();
 }
 
 void MapROS::itmScoreCallback(const std_msgs::msg::Float64::SharedPtr msg)
 {
-  itm_score_ = msg->data;
+  itm_score_ = std::isfinite(msg->data) ? msg->data : -1.0;
+}
+
+// Validate the entire observation before a service request can reset an episode or fuse a map.
+bool MapROS::validDetections(const plan_env::msg::MultipleMasksWithConfidence& objects)
+{
+  if (objects.confidence_scores.size() != objects.point_clouds.size() ||
+      objects.label_indices.size() != objects.point_clouds.size())
+    return false;
+  for (size_t i = 0; i < objects.point_clouds.size(); ++i) {
+    const auto& cloud = objects.point_clouds[i];
+    const auto confidence_score = objects.confidence_scores[i];
+    const auto label = objects.label_indices[i];
+    if (!std::isfinite(confidence_score) || confidence_score < 0.0 || confidence_score > 1.0 ||
+        label < 0 || label >= 5 || cloud.width == 0 || cloud.height == 0 ||
+        cloud.point_step < sizeof(float) * 3 ||
+        static_cast<size_t>(cloud.width) * cloud.point_step > cloud.row_step ||
+        static_cast<size_t>(cloud.row_step) * cloud.height != cloud.data.size())
+      return false;
+    const auto valid_xyz = [&](const char* axis) {
+      return std::any_of(cloud.fields.begin(), cloud.fields.end(), [&](const auto& field) {
+        return field.name == axis && field.datatype == sensor_msgs::msg::PointField::FLOAT32 &&
+               field.count == 1 && field.offset <= cloud.point_step - sizeof(float);
+      });
+    };
+    if (!valid_xyz("x") || !valid_xyz("y") || !valid_xyz("z"))
+      return false;
+  }
+  return true;
 }
 
 void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithConfidence::SharedPtr msg)
 {
-  // Validate message structure consistency
-  if (!(msg->confidence_scores.size() == msg->point_clouds.size() &&
-          msg->confidence_scores.size() == msg->label_indices.size())) {
-    RCLCPP_ERROR(node_->get_logger(), "[Bug] The MultipleMasksWithConfidence msg is wrong!!!");
+  if (!validDetections(*msg)) {
+    RCLCPP_ERROR(node_->get_logger(), "Invalid detection arrays or XYZ point cloud");
     return;
   }
+  if (!depth_image_ || depth_image_->empty())
+    return;
 
   auto t1 = node_->get_clock()->now();
 
-  // Check camera orientation - only process when looking down (for better object detection)
+  // Preserve the original optical-frame gate during the initial scan.
   Eigen::Vector3d euler =
       camera_q_.toRotationMatrix().eulerAngles(2, 1, 0);  // ZYX order: yaw, roll, pitch
   if (euler[2] < 0)
     euler[2] += M_PI;
   double camera_pitch = euler[2];
-  if (camera_pitch < 1.5)  // Skip if camera not tilted down enough
+  if (camera_pitch < 1.5)
     return;
 
-  // Backup previous over-depth object cloud for consistency tracking
-  auto last_over_depth_cloud =
-      std::make_shared<PointCloud3D>(*map_->object_map2d_->over_depth_object_cloud_);
+  const Eigen::Vector3d optical_axis = camera_q_ * Eigen::Vector3d::UnitZ();
+  const auto previous_far_cloud = map_->object_map2d_->over_depth_object_cloud_;
   map_->object_map2d_->over_depth_object_cloud_.reset(new PointCloud3D());
 
-  // Initialize point cloud processing tools and containers
   pcl::VoxelGrid<Point3D> voxel_filter;
   PointCloud3D::Ptr all_object_cloud(new PointCloud3D());
   PointCloud3D::Ptr filtered_all_object_cloud(new PointCloud3D());
@@ -244,13 +282,21 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
 
   // Process each detected object in the message
   for (size_t i = 0; i < msg->confidence_scores.size(); i++) {
-    auto cloud = msg->point_clouds[i];
+    const auto& cloud = msg->point_clouds[i];
     auto confidence_score = msg->confidence_scores[i];
     auto label = msg->label_indices[i];
 
     // Convert ROS2 message to PCL point cloud
     PointCloud3D::Ptr single_object_cloud(new PointCloud3D());
     pcl::fromROSMsg(cloud, *single_object_cloud);
+    auto& pts = single_object_cloud->points;
+    pts.erase(std::remove_if(pts.begin(), pts.end(), [](const auto& p) {
+      return !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z);
+    }), pts.end());
+    if (pts.empty())
+      continue;
+    single_object_cloud->width = pts.size();
+    single_object_cloud->height = 1;
     *all_object_cloud += *single_object_cloud;
 
     // Apply voxel grid downsampling to reduce computational load
@@ -258,29 +304,30 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
     voxel_filter.setLeafSize(0.04f, 0.04f, 0.06f);
     voxel_filter.filter(*single_object_cloud);
 
-    // Filter out points beyond sensor accuracy range (>5m depth is unreliable)
-    PointCloud3D::Ptr tmp_object_cloud(new PointCloud3D());
-    PointCloud3D::Ptr over_depth_object_cloud(new PointCloud3D());
-    for (auto object_pt : single_object_cloud->points) {
-      Eigen::Vector3d object_pt3d = Eigen::Vector3d(object_pt.x, object_pt.y, object_pt.z);
-      if ((object_pt3d - camera_pos_).norm() > depth_filter_maxdist_ - 0.10) {
-        // Store over-depth points for target objects (label == 0) for tracking consistency
+    // Habitat reports axial depth. A point near the edge of the image can have
+    // an in-range Z coordinate even when its Euclidean range exceeds max depth.
+    PointCloud3D::Ptr measured(new PointCloud3D());
+    PointCloud3D clipped;
+    for (const auto& point : single_object_cloud->points) {
+      const Eigen::Vector3d world(point.x, point.y, point.z);
+      const double z = optical_axis.dot(world - camera_pos_);
+      if (z <= depth_filter_mindist_)
+        continue;
+      if (z > depth_filter_maxdist_ - 0.10) {
         if (label == 0)
-          over_depth_object_cloud->points.push_back(object_pt);
+          clipped.push_back(point);
         continue;
       }
-      tmp_object_cloud->points.push_back(object_pt);
+      measured->push_back(point);
     }
-    single_object_cloud = tmp_object_cloud;
-
-    // Skip objects that are entirely beyond valid depth range
-    if (single_object_cloud->points.empty()) {
-      if (!over_depth_object_cloud->points.empty()) {
-        RCLCPP_ERROR(node_->get_logger(), "Have all over depth object cloud!!!!");
-        *map_->object_map2d_->over_depth_object_cloud_ += *over_depth_object_cloud;
-      }
+    // In both interfaces a fully clipped target supplies a bearing only.
+    // Its points are never inserted into measured object clusters.
+    if (measured->empty()) {
+      if (!clipped.empty())
+        *map_->object_map2d_->over_depth_object_cloud_ += clipped;
       continue;
     }
+    single_object_cloud = measured;
 
     // Apply DBSCAN clustering to remove noise and outliers
     single_object_cloud = dbscan(single_object_cloud, 0.12f, 10);
@@ -303,17 +350,9 @@ void MapROS::detectedObjectCloudCallback(const plan_env::msg::MultipleMasksWithC
     detected_objects.push_back(detected_object);
   }
 
-  // Maintain consistency in over-depth object tracking
-  if (continue_over_depth_count_ == -1 &&
-      !map_->object_map2d_->over_depth_object_cloud_->points.empty())
-    continue_over_depth_count_ = 0;
-  else if (continue_over_depth_count_ <= 4 && continue_over_depth_count_ >= 0) {
-    continue_over_depth_count_++;
-    *map_->object_map2d_->over_depth_object_cloud_ = *last_over_depth_cloud;
-  }
-  else {
-    continue_over_depth_count_ = -1;
-  }
+  auto& far_cloud = map_->object_map2d_->over_depth_object_cloud_;
+  if (reuseFarDetection(!far_cloud->empty(), continue_over_depth_count_))
+    far_cloud = previous_far_cloud;
 
   // Publish visualization point clouds for debugging and monitoring
   publishPointCloud(filtered_object_cloud_pub_, filtered_all_object_cloud);
@@ -340,40 +379,68 @@ void MapROS::updateESDFCallback()
 
   auto t1 = node_->get_clock()->now();
   map_->updateESDFMap();
+  map_ready_ = true;
   esdf_need_update_ = false;
   double esdf_time = (node_->get_clock()->now() - t1).seconds();
   RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 50000,
       "[Calculating Time] ESDF Map process time = %.3f s", esdf_time);
 }
 
-void MapROS::depthPoseCallback(
+bool MapROS::applyObservation(const plan_env::srv::PlanStep::Request::SharedPtr& frame)
+{
+  // Aliasing pointers share the request lifetime without copying images or XYZ data.
+  const auto& k = frame->intrinsics;
+  fx_ = k[0];
+  fy_ = k[1];
+  cx_ = k[2];
+  cy_ = k[3];
+  depth_filter_mindist_ = k[4];
+  depth_filter_maxdist_ = k[5];
+  itm_score_ = frame->itm_score;
+  if (!depthPoseCallback({frame, &frame->depth}, {frame, &frame->camera}))
+    return false;
+  detectedObjectCloudCallback({frame, &frame->objects});
+  updateESDFCallback();
+  return true;
+}
+
+bool MapROS::depthPoseCallback(
     const sensor_msgs::msg::Image::ConstSharedPtr& img,
     const nav_msgs::msg::Odometry::ConstSharedPtr& pose)
 {
-  // Extract camera pose from odometry message
-  camera_pos_(0) = pose->pose.pose.position.x;
-  camera_pos_(1) = pose->pose.pose.position.y;
-  camera_pos_(2) = pose->pose.pose.position.z;
-  camera_q_ = Eigen::Quaterniond(pose->pose.pose.orientation.w, pose->pose.pose.orientation.x,
-      pose->pose.pose.orientation.y, pose->pose.pose.orientation.z);
+  const auto& p = pose->pose.pose;
+  Eigen::Vector3d position(p.position.x, p.position.y, p.position.z);
+  Eigen::Quaterniond orientation(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z);
+  const Eigen::Vector2d camera_pos = position.head<2>();
+  if (!position.allFinite() || !std::isfinite(orientation.norm()) ||
+      orientation.norm() < 1e-8 || !map_->isInMap(camera_pos) ||
+      img->width == 0 || img->height == 0)
+    return false;
+  orientation.normalize();
 
-  // Calculate camera yaw angle for value map updates
-  Eigen::Vector3d euler =
-      camera_q_.toRotationMatrix().eulerAngles(2, 1, 0);  // ZYX order: yaw, roll, pitch
-  double camera_yaw = euler[0];
-  Eigen::Vector2d camera_pos = Eigen::Vector2d(camera_pos_(0), camera_pos_(1));
-
-  // Skip processing if camera is outside map bounds
-  if (!map_->isInMap(camera_pos))
-    return;
-
-  // Convert depth image format (Habitat publishes Float32, some sensors use 8UC1)
-  cv_bridge::CvImagePtr cv_ptr = cv_bridge::toCvCopy(img, img->encoding);
-  if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1)
-    (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, k_depth_scaling_factor_);
-  if (img->encoding == sensor_msgs::image_encodings::TYPE_8UC1)
-    (cv_ptr->image).convertTo(cv_ptr->image, CV_16UC1, 255.0);
-  cv_ptr->image.copyTo(*depth_image_);
+  // Do not replace a valid camera pose with one from a rejected image.
+  try {
+    const auto cv_ptr = cv_bridge::toCvShare(img, img->encoding);
+    if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1)
+      cv_ptr->image.convertTo(*depth_image_, CV_16UC1, k_depth_scaling_factor_);
+    else if (img->encoding == sensor_msgs::image_encodings::TYPE_8UC1)
+      cv_ptr->image.convertTo(*depth_image_, CV_16UC1, k_depth_scaling_factor_ / 255.0);
+    else if (img->encoding == sensor_msgs::image_encodings::TYPE_16UC1)
+      cv_ptr->image.copyTo(*depth_image_);
+    else {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+          "Unsupported depth encoding: %s", img->encoding.c_str());
+      return false;
+    }
+  } catch (const std::exception& e) {
+    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+        "Ignoring invalid depth image: %s", e.what());
+    return false;
+  }
+  camera_pos_ = position;
+  camera_q_ = orientation;
+  const Eigen::Vector3d forward = camera_q_ * Eigen::Vector3d::UnitZ();
+  const double camera_yaw = std::atan2(forward.y(), forward.x());
 
   auto t1 = node_->get_clock()->now();
 
@@ -383,8 +450,6 @@ void MapROS::depthPoseCallback(
 
   // Update occupancy grid with filtered depth data
   vector<Eigen::Vector2i> free_grids;
-  // Dilate free_grids to ensure more complete coverage
-  dilateGrids(free_grids, 1);
   map_->inputDepthCloud2D(filtered_depth_cloud2d_, camera_pos_, free_grids);
   double process_time = (node_->get_clock()->now() - t1).seconds();
   RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 50000,
@@ -392,8 +457,11 @@ void MapROS::depthPoseCallback(
 
   t1 = node_->get_clock()->now();
   // Update semantic value map if ITM score is available
-  if (itm_score_ != -1.0)
-    map_->value_map_->updateValueMap(camera_pos, camera_yaw, free_grids, itm_score_);
+  if (itm_score_ != -1.0) {
+    dilateGrids(free_grids, 1);
+    const double hfov = 2.0 * std::atan(0.5 * img->width / fx_);
+    map_->value_map_->updateValueMap(camera_pos, camera_yaw, free_grids, itm_score_, hfov);
+  }
   double value_map_time = (node_->get_clock()->now() - t1).seconds();
   RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 50000,
       "[Calculating Time] Value Map process time = %.3f s", value_map_time);
@@ -404,28 +472,42 @@ void MapROS::depthPoseCallback(
     esdf_need_update_ = true;
     local_updated_ = false;
   }
+  // A consumer can now distinguish a new observation from a queued pre-reset cloud.
+  publishPointCloud(depth_cloud_pub_, depth_cloud_, &img->header.stamp);
+  return true;
 }
 
 void MapROS::processDepthImage()
 {
   proj_points_cnt_ = 0;
 
-  uint16_t* row_ptr;
+  if (!depth_image_ || depth_image_->empty())
+    return;
+  if (depth_image_->type() != CV_16UC1) {
+    RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000, "Depth image must be CV_16UC1 after conversion");
+    return;
+  }
+
+  const uint16_t* row_ptr;
   int cols = depth_image_->cols;
   int rows = depth_image_->rows;
+  const int margin = std::min(depth_filter_margin_, std::min(rows, cols) / 2);
+  const std::size_t max_points =
+      static_cast<std::size_t>((rows + skip_pixel_ - 1) / skip_pixel_) *
+      static_cast<std::size_t>((cols + skip_pixel_ - 1) / skip_pixel_);
+  depth_cloud_->points.resize(max_points);
   double depth;
   Eigen::Matrix3d camera_r = camera_q_.toRotationMatrix();
   Eigen::Vector3d pt_cur, pt_world;
   const double inv_factor = 1.0 / k_depth_scaling_factor_;
 
   // Iterate through depth image pixels with margin and skipping for efficiency
-  for (int v = depth_filter_margin_; v < rows - depth_filter_margin_; v += skip_pixel_) {
-    row_ptr = depth_image_->ptr<uint16_t>(v) + depth_filter_margin_;
-    for (int u = depth_filter_margin_; u < cols - depth_filter_margin_; u += skip_pixel_) {
+  for (int v = margin; v < rows - margin; v += skip_pixel_) {
+    row_ptr = depth_image_->ptr<uint16_t>(v);
+    for (int u = margin; u < cols - margin; u += skip_pixel_) {
       // Convert pixel depth value to metric distance
-      depth = (*row_ptr) * inv_factor * (depth_filter_maxdist_ - depth_filter_mindist_) +
+      depth = row_ptr[u] * inv_factor * (depth_filter_maxdist_ - depth_filter_mindist_) +
               depth_filter_mindist_;
-      row_ptr = row_ptr + skip_pixel_;
 
       // Apply depth range filtering
       if (depth > depth_filter_maxdist_)
@@ -440,17 +522,26 @@ void MapROS::processDepthImage()
 
       // Transform to world coordinates
       pt_world = camera_r * pt_cur + camera_pos_;
+      if (proj_points_cnt_ >= depth_cloud_->points.size())
+        continue;
       auto& pt = depth_cloud_->points[proj_points_cnt_++];
       pt.x = pt_world[0];
       pt.y = pt_world[1];
       pt.z = pt_world[2];
     }
   }
-  publishPointCloud(depth_cloud_pub_, depth_cloud_);
+  depth_cloud_->points.resize(proj_points_cnt_);
+  depth_cloud_->width = proj_points_cnt_;
+  depth_cloud_->height = 1;
+  depth_cloud_->is_dense = true;
 }
 
 void MapROS::getObservationObjectsCloud(const std::vector<int>& filter_object_ids)
 {
+  vector<Eigen::Vector3d> bmins, bmaxs;
+  map_->object_map2d_->getObjectBoxes(bmins, bmaxs);
+  if (bmins.empty() || bmins.size() != bmaxs.size() || depth_cloud_->empty())
+    return;
   // Downsample depth cloud for efficient processing
   PointCloud3D::Ptr filtered_depth_cloud(new PointCloud3D());
   pcl::VoxelGrid<Point3D> voxel_filter;
@@ -458,11 +549,10 @@ void MapROS::getObservationObjectsCloud(const std::vector<int>& filter_object_id
   voxel_filter.setLeafSize(0.1f, 0.1f, 0.1f);
   voxel_filter.filter(*filtered_depth_cloud);
 
-  // Get object bounding boxes and create filter flags
-  vector<Eigen::Vector3d> bmins, bmaxs;
-  map_->object_map2d_->getObjectBoxes(bmins, bmaxs);
   vector<char> filter_object_flag(bmins.size(), 0);
-  for (auto filter_object_id : filter_object_ids) filter_object_flag[filter_object_id] = 1;
+  for (int id : filter_object_ids)
+    if (id >= 0 && static_cast<size_t>(id) < filter_object_flag.size())
+      filter_object_flag[id] = 1;
 
   // Use CropBox filter to extract points within object bounding boxes
   pcl::CropBox<Point3D> crop_box_filter;
@@ -592,8 +682,12 @@ bool MapROS::interpolateLineAtZ(
   if ((A.z() - target_z) * (B.z() - target_z) > 0)
     return false;  // target_z not within segment bounds
 
+  // A horizontal segment has no unique intersection with the target plane.
+  const double denominator = B.z() - A.z();
+  if (std::abs(denominator) < 1e-9)
+    return false;
   // Calculate interpolation parameter t (0 = point A, 1 = point B)
-  double t = (target_z - A.z()) / (B.z() - A.z());
+  double t = (target_z - A.z()) / denominator;
 
   // Linear interpolation for X and Y coordinates
   double x = A.x() + t * (B.x() - A.x());
@@ -604,7 +698,7 @@ bool MapROS::interpolateLineAtZ(
 
 PointCloud3D::Ptr MapROS::dbscan(const PointCloud3D::Ptr& cloud, double eps, int minPts)
 {
-  if (cloud->empty()) {
+  if (!cloud || cloud->empty() || !std::isfinite(eps) || eps <= 0.0 || minPts < 1) {
     RCLCPP_ERROR(node_->get_logger(), "[DBSCAN] Input cloud is empty!");
     return nullptr;
   }

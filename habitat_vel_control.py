@@ -1,7 +1,5 @@
 import os
 import signal
-import gzip
-import json
 import time
 
 import habitat
@@ -11,12 +9,12 @@ from omegaconf import DictConfig
 from habitat.config.default import patch_config
 import hydra  # noqa
 from habitat2ros.habitat_publisher import ROSPublisherNonNode
+from basic_utils.dataset_labels import load_category_aliases, normalize_category
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from copy import deepcopy
 from std_msgs.msg import Float64, String
-from vlm.Labels import MP3D_ID_TO_NAME
 from geometry_msgs.msg import Twist, PoseStamped
 import habitat_sim
 from habitat_sim.utils import common as utils
@@ -115,15 +113,9 @@ def main(cfg: DictConfig) -> None:
 
 
 def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
-    with gzip.open(
-        "data/datasets/objectnav/mp3d/v1/val/val.json.gz", "rt", encoding="utf-8"
-    ) as f:
-        val_data = json.load(f)
-    category_to_coco = val_data.get("category_to_mp3d_category_id", {})
-    id_to_name = {
-        category_to_coco[cat]: MP3D_ID_TO_NAME[idx]
-        for idx, cat in enumerate(category_to_coco)
-    }
+    category_aliases = load_category_aliases(
+        "data/datasets/objectnav/mp3d/v1/val/val.json.gz"
+    )
 
     cfg = patch_config(cfg)
     env_count = cfg.test_epi_num
@@ -194,9 +186,7 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
 
     label = env.current_episode.object_category
 
-    if label in category_to_coco:
-        coco_id = category_to_coco[label]
-        label = id_to_name.get(coco_id, label)
+    label = normalize_category(label, category_aliases)
 
     # Publish the selected label so external nodes (e.g. real-world node) can receive it
     try:

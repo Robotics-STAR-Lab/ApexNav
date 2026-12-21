@@ -1,64 +1,89 @@
 #include "controller/mpc.h"
+#include <algorithm>
+#include <cmath>
 
 using namespace std;
 
 void MPC::init(rclcpp::Node::SharedPtr node)
 {
-  node_ = node;
+  clock_ = node->get_clock();
 
   // Declare and get parameters
-  if (!node_->has_parameter("mpc.du_threshold")) {
-    node_->declare_parameter("mpc.du_threshold", -1.0);
+  if (!node->has_parameter("mpc.du_threshold")) {
+    node->declare_parameter("mpc.du_threshold", -1.0);
   }
-  if (!node_->has_parameter("mpc.max_iter")) {
-    node_->declare_parameter("mpc.max_iter", -1);
+  if (!node->has_parameter("mpc.max_iter")) {
+    node->declare_parameter("mpc.max_iter", -1);
   }
-  if (!node_->has_parameter("mpc.delay_num")) {
-    node_->declare_parameter("mpc.delay_num", -1);
+  if (!node->has_parameter("mpc.delay_num")) {
+    node->declare_parameter("mpc.delay_num", -1);
   }
-  if (!node_->has_parameter("mpc.tolerance")) {
-    node_->declare_parameter("mpc.tolerance", 0.1);
+  if (!node->has_parameter("mpc.tolerance")) {
+    node->declare_parameter("mpc.tolerance", 0.1);
   }
-  if (!node_->has_parameter("mpc.matrix_q")) {
-    node_->declare_parameter("mpc.matrix_q", std::vector<double>());
+  if (!node->has_parameter("mpc.matrix_q")) {
+    node->declare_parameter("mpc.matrix_q", std::vector<double>());
   }
-  if (!node_->has_parameter("mpc.matrix_r")) {
-    node_->declare_parameter("mpc.matrix_r", std::vector<double>());
+  if (!node->has_parameter("mpc.matrix_r")) {
+    node->declare_parameter("mpc.matrix_r", std::vector<double>());
   }
-  if (!node_->has_parameter("mpc.matrix_rd")) {
-    node_->declare_parameter("mpc.matrix_rd", std::vector<double>());
+  if (!node->has_parameter("mpc.matrix_rd")) {
+    node->declare_parameter("mpc.matrix_rd", std::vector<double>());
   }
 
-  du_th = node_->get_parameter("mpc.du_threshold").as_double();
-  dt = node_->get_parameter("mpc.dt").as_double();
-  max_iter = node_->get_parameter("mpc.max_iter").as_int();
-  T = node_->get_parameter("mpc.predict_steps").as_int();
-  delay_num = node_->get_parameter("mpc.delay_num").as_int();
-  max_speed = node_->get_parameter("max_correction_vel").as_double();
-  max_omega = node_->get_parameter("max_correction_omega").as_double();
+  du_th = node->get_parameter("mpc.du_threshold").as_double();
+  dt = node->get_parameter("mpc.dt").as_double();
+  max_iter = node->get_parameter("mpc.max_iter").as_int();
+  T = node->get_parameter("mpc.predict_steps").as_int();
+  delay_num = node->get_parameter("mpc.delay_num").as_int();
+  max_speed = node->get_parameter("max_correction_vel").as_double();
+  max_omega = node->get_parameter("max_correction_omega").as_double();
   min_speed = 0.0;
   max_accel = max_speed;
-  tolerance = node_->get_parameter("mpc.tolerance").as_double();
-  Q = node_->get_parameter("mpc.matrix_q").as_double_array();
-  R = node_->get_parameter("mpc.matrix_r").as_double_array();
-  Rd = node_->get_parameter("mpc.matrix_rd").as_double_array();
+  tolerance = node->get_parameter("mpc.tolerance").as_double();
+  Q = node->get_parameter("mpc.matrix_q").as_double_array();
+  R = node->get_parameter("mpc.matrix_r").as_double_array();
+  Rd = node->get_parameter("mpc.matrix_rd").as_double_array();
+
+  const auto valid_weights = [](const auto& weights, size_t length) {
+    return weights.size() == length &&
+        std::all_of(weights.begin(), weights.end(), [](double w) {
+          return std::isfinite(w) && w >= 0.0;
+        });
+  };
+  if (T < 3 || T > 500 || !std::isfinite(dt) || dt <= 0.0 || delay_num < 0 ||
+      delay_num >= T - 1 || max_iter <= 0 || !valid_weights(Q, 4) || !valid_weights(R, 2) ||
+      !valid_weights(Rd, 2) || !std::isfinite(du_th) || du_th < 0 ||
+      !std::isfinite(max_speed) || max_speed <= 0.0 ||
+      !std::isfinite(max_omega) || max_omega <= 0.0)
+    throw std::invalid_argument("Invalid MPC dimensions, weights or velocity limits");
 
   has_odom = false;
   receive_traj_ = false;
   max_comega = max_omega / 3.0 * 2.0 * dt;
   max_cv = max_accel * dt;
-  xref = Eigen::Matrix<double, 4, 500>::Zero(4, 500);
-  last_output = output = dref = Eigen::Matrix<double, 2, 500>::Zero(2, 500);
-  for (int i = 0; i < delay_num; i++) output_buff.push_back(Eigen::Vector2d::Zero());
+  // T inputs propagate the initial state into T additional states.
+  xbar.resize(T + 1);
+  xopt.resize(T + 1);
+  xref.setZero(4, T);
+  last_output = output = dref = Eigen::MatrixXd::Zero(2, T);
+  reset();
 
-  predict_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("mpc_car/predict_path", 10);
-  ref_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("mpc_car/reference_path", 10);
-  err_pub_ = node_->create_publisher<std_msgs::msg::Float64>("mpc_car/track_err", 10);
+  predict_pub_ = node->create_publisher<visualization_msgs::msg::Marker>("mpc_car/predict_path", 10);
+  ref_pub_ = node->create_publisher<visualization_msgs::msg::Marker>("mpc_car/reference_path", 10);
+  err_pub_ = node->create_publisher<std_msgs::msg::Float64>("mpc_car/track_err", 10);
+}
+
+void MPC::reset()
+{
+  has_odom = false;
+  output.setZero();
+  output_buff.assign(delay_num, Eigen::Vector2d::Zero());
 }
 
 void MPC::setOdom(const Eigen::Vector4d& car_state)
 {
-  has_odom = true;
+  has_odom = car_state.allFinite();
   now_state.x = car_state(0);
   now_state.y = car_state(1);
   now_state.yaw = car_state(2);
@@ -67,10 +92,14 @@ void MPC::setOdom(const Eigen::Vector4d& car_state)
 
 Eigen::Vector2d MPC::calCmd(const std::vector<Eigen::Vector3d>& _xref)
 {
+  if (!has_odom || static_cast<int>(_xref.size()) < T || T < 3 || delay_num >= T - 1)
+    return Eigen::Vector2d::Zero();
   std_msgs::msg::Float64 err;
   err.data = Eigen::Vector2d(now_state.x - _xref[0](0), now_state.y - _xref[0](1)).norm();
   err_pub_->publish(err);
   for (int i = 0; i < T; i++) {
+    if (!_xref[i].allFinite())
+      return Eigen::Vector2d::Zero();
     xref(0, i) = _xref[i](0);
     xref(1, i) = _xref[i](1);
     xref(3, i) = _xref[i](2);
@@ -102,18 +131,8 @@ void MPC::getLinearModel(const MPCState& s)
 
 void MPC::stateTrans(MPCState& s, double v, double yaw_dot)
 {
-  if (yaw_dot >= max_omega) {
-    yaw_dot = max_omega;
-  }
-  else if (yaw_dot <= -max_omega) {
-    yaw_dot = -max_omega;
-  }
-  if (s.v >= max_speed) {
-    s.v = max_speed;
-  }
-  else if (s.v <= min_speed) {
-    s.v = min_speed;
-  }
+  yaw_dot = std::max(-max_omega, std::min(max_omega, yaw_dot));
+  v = std::max(min_speed, std::min(max_speed, v));
 
   s.x = s.x + v * cos(s.yaw) * dt;
   s.y = s.y + v * sin(s.yaw) * dt;
@@ -164,7 +183,7 @@ void MPC::predictMotion(MPCState* b)
   }
 }
 
-void MPC::solveMPCV()
+bool MPC::solveMPCV()
 {
   const int dimx = 3 * (T - delay_num);
   const int dimu = 2 * (T - delay_num);
@@ -352,30 +371,34 @@ void MPC::solveMPCV()
   solver.data()->setNumberOfVariables(nx);
   solver.data()->setNumberOfConstraints(nc);
   if (!solver.data()->setHessianMatrix(hessian))
-    return;
+    return false;
   if (!solver.data()->setGradient(gradient))
-    return;
+    return false;
   if (!solver.data()->setLinearConstraintsMatrix(linearMatrix))
-    return;
+    return false;
   if (!solver.data()->setLowerBound(lowerBound))
-    return;
+    return false;
   if (!solver.data()->setUpperBound(upperBound))
-    return;
+    return false;
 
   // instantiate the solver
   if (!solver.initSolver())
-    return;
+    return false;
 
   // controller input and QPSolution vector
   Eigen::VectorXd QPSolution;
 
   // solve the QP problem
   if (solver.solveProblem() != OsqpEigen::ErrorExitFlag::NoError)
-    return;
+    return false;
 
   // get the controller input
+  if (solver.getStatus() != OsqpEigen::Status::Solved &&
+      solver.getStatus() != OsqpEigen::Status::SolvedInaccurate)
+    return false;
   QPSolution = solver.getSolution();
-  // RCLCPP_INFO(node_->get_logger(), "Solution: v0=%f     omega0=%f", QPSolution[dimx], QPSolution[dimx+1]);
+  if (QPSolution.size() != nx || !QPSolution.allFinite())
+    return false;
   for (int i = 0; i < delay_num; i++) {
     output(0, i) = output_buff[i][0];
     output(1, i) = output_buff[i][1];
@@ -384,6 +407,7 @@ void MPC::solveMPCV()
     output(0, j + delay_num) = QPSolution[dimx + i];
     output(1, j + delay_num) = QPSolution[dimx + i + 1];
   }
+  return true;
 }
 
 void MPC::getCmd()
@@ -393,7 +417,12 @@ void MPC::getCmd()
   for (iter = 0; iter < max_iter; iter++) {
     predictMotion();
     last_output = output;
-    solveMPCV();
+    if (!solveMPCV()) {
+      reset();
+      RCLCPP_ERROR_THROTTLE(rclcpp::get_logger("mpc"), *clock_, 1000,
+          "MPC solve failed, stopping");
+      return;
+    }
     double du = 0;
     for (int i = 0; i < output.cols(); i++) {
       du = du + fabs(output(0, i) - last_output(0, i)) + fabs(output(1, i) - last_output(1, i));
@@ -406,12 +435,12 @@ void MPC::getCmd()
     }
   }
   if (iter == max_iter) {
-    RCLCPP_WARN(node_->get_logger(), "MPC Iterative is max iter");
+    RCLCPP_WARN_THROTTLE(rclcpp::get_logger("mpc"), *clock_, 1000, "MPC iteration limit reached");
   }
 
-  predictMotion(xopt);
+  predictMotion(xopt.data());
   drawRefPath();
-  drawPredictPath(xopt);
+  drawPredictPath(xopt.data());
   // cmd.speed = output(0, delay_num);
   // cmd.omega = output(1, delay_num);
   if (delay_num > 0) {

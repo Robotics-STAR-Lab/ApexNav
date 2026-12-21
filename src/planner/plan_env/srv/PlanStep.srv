@@ -1,0 +1,19 @@
+# One complete, coherent Habitat observation. A new episode starts at step 0.
+uint64 episode
+uint32 step
+float64 confidence_threshold
+float64 itm_score
+# fx, fy, cx, cy, min depth and max depth in meters for normalized 32FC1.
+float64[6] intrinsics
+nav_msgs/Odometry odom
+nav_msgs/Odometry camera
+sensor_msgs/Image depth
+plan_env/MultipleMasksWithConfidence objects
+---
+uint64 episode
+uint32 step
+bool ok
+string error
+int32 action
+int32 state
+int32 result

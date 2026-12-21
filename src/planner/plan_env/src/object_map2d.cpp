@@ -62,6 +62,7 @@ ObjectMap2D::ObjectMap2D(SDFMap2D* sdf_map, rclcpp::Node::SharedPtr node)
 
 void ObjectMap2D::setConfidenceThreshold(double val)
 {
+  if (val == min_confidence_) return;
   min_confidence_ = val;
   RCLCPP_INFO(node_->get_logger(), "Set Confidence Threshold = %f", val);
 }
@@ -78,7 +79,7 @@ void ObjectMap2D::setConfidenceThreshold(double val)
  * @param itm_score Image-text matching score for context weighting
  */
 void ObjectMap2D::inputObservationObjectsCloud(
-    const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> observation_clouds,
+    const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>>& observation_clouds,
     const double& itm_score)
 {
   // Only process observations in fusion mode with observation enabled
@@ -86,28 +87,27 @@ void ObjectMap2D::inputObservationObjectsCloud(
     return;
 
   // Process each observation cloud against corresponding objects
-  for (int i = 0; i < (int)observation_clouds.size(); i++) {
-    auto observation_cloud = observation_clouds[i];
-    auto object = objects_[i];
+  for (int i = 0; i < (int)observation_clouds.size() && i < (int)objects_.size(); i++) {
+    const auto& observation_cloud = observation_clouds[i];
+    auto& object = objects_[i];
 
-    if (observation_cloud->points.empty())
+    if (!observation_cloud || observation_cloud->points.empty())
       continue;
 
+    pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
+    kdtree.setInputCloud(observation_cloud);
+    std::vector<int> point_idx_search(1);
+    std::vector<float> point_squared_distance(1);
     // Check overlap with each possible object classification
     for (int label = 0; label < 5; ++label) {
-      if (object.confidence_scores_[label] < 1e-3)
+      if (!object.clouds_[label] || object.confidence_scores_[label] < 1e-3)
         continue;  // Skip labels with negligible confidence
 
-      // Setup spatial search for overlap computation
-      pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
-      kdtree.setInputCloud(observation_cloud);
       double distance_threshold = leaf_size_ * 1.1;  // Spatial overlap threshold
       int overlap_count = 0;
 
       // Count overlapping points between object and observation clouds
       for (const auto& point : object.clouds_[label]->points) {
-        std::vector<int> point_idx_search;
-        std::vector<float> point_squared_distance;
         if (kdtree.nearestKSearch(point, 1, point_idx_search, point_squared_distance) > 0) {
           // Points within threshold are considered overlapping
           if (point_squared_distance[0] <= distance_threshold * distance_threshold) {
@@ -135,9 +135,8 @@ void ObjectMap2D::inputObservationObjectsCloud(
       merged_object.confidence_scores_[label] = fusionConfidenceScore(total_last, confidence_last,
           observation_now, confidence_now, total_now, merged_object.observation_cloud_sums_[label]);
       printFusionInfo(merged_object, label, "[Observation]");
-      // ROS_WARN("[Observation] id = %d label = %d overlap_count = %d object_cloud = %ld",
-      //     merged_object.id_, label, overlap_count, object.clouds_[label]->points.size());
     }
+    updateObjectBestLabel(i);
   }
 }
 
@@ -145,25 +144,30 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
 {
   auto object_cloud = detected_object.cloud;
 
+  if (!object_cloud || object_cloud->points.empty() || detected_object.label < 0 ||
+      detected_object.label >= 5 || !std::isfinite(detected_object.score))
+    return -1;
+
   // Initialize clustering analysis variables
   int point_num = object_cloud->points.size();
-  int obj_idx = -1;
   vector<Eigen::Vector2d> object_point2Ds;
-  vector<char> flag_2d(sdf_map_->getVoxelNum(), 0);  // Duplicate point prevention
+  std::unordered_set<int> visited;
 
   // Process each point in the detected object cloud
   for (int i = 0; i < point_num; i++) {
     Eigen::Vector2i idx;
     Eigen::Vector2d pt_w;
     pt_w << object_cloud->points[i].x, object_cloud->points[i].y;
+    if (!pt_w.allFinite() || !sdf_map_->isInMap(pt_w))
+      continue;
     sdf_map_->posToIndex(pt_w, idx);
+    if (!sdf_map_->isInMap(idx))
+      continue;
     int adr = sdf_map_->toAddress(idx);
 
     // Skip duplicate grid cells
-    if (flag_2d[adr] == 1)
+    if (!visited.insert(adr).second)
       continue;
-
-    flag_2d[adr] = 1;
 
     // Validate if point satisfies object characteristics
     if (isSatisfyObject(pt_w)) {
@@ -177,25 +181,25 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     return -1;
   }
 
-  // Search for existing object clusters in neighborhood
-  for (auto pt_w : object_point2Ds) {
-    Eigen::Vector2i idx;
-    sdf_map_->posToIndex(pt_w, idx);
-
-    // Get neighboring grid cells within clustering radius
-    auto nbrs = allGridsDistance(idx, 0.08);
-    nbrs.push_back(idx);
-
-    // Check neighbors for existing object associations
-    for (auto nbr : nbrs) {
-      int nbr_adr = sdf_map_->toAddress(nbr);
-      if (object_indexs_[nbr_adr] != -1) {
-        // Found existing object cluster - use first match
-        // TODO: Implement multi-object merging for complex scenarios
-        obj_idx = object_indexs_[nbr_adr];
-        break;
+  ClusterVotes votes;
+  for (const auto& point : object_point2Ds) {
+    const int address = toAdr(point);
+    votes.observe(address, object_indexs_[address], true);
+  }
+  int obj_idx = votes.winner();
+  if (obj_idx < 0) {
+    // Only look around the detection when it did not overlap a known cluster.
+    for (const auto& point : object_point2Ds) {
+      Eigen::Vector2i idx;
+      sdf_map_->posToIndex(point, idx);
+      for (const auto& neighbor : allGridsDistance(idx, 0.08)) {
+        if (!sdf_map_->isInMap(neighbor))
+          continue;
+        const int address = sdf_map_->toAddress(neighbor);
+        votes.observe(address, object_indexs_[address], false);
       }
     }
+    obj_idx = votes.winner();
   }
 
   // Apply voxel grid filtering to reduce point cloud density
@@ -213,16 +217,13 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     obj_idx = object_indexs_[toAdr(object_point2Ds[0])];
   }
 
-  // Update classification and visualization
+  if (obj_idx < 0 || obj_idx >= static_cast<int>(objects_.size())) {
+    RCLCPP_WARN(node_->get_logger(), "Could not associate point cloud with an object");
+    return -1;
+  }
   updateObjectBestLabel(obj_idx);
   if (is_vis_cloud_)
     publishObjectClouds();
-
-  // Validate successful clustering
-  if (obj_idx == -1) {
-    RCLCPP_ERROR(node_->get_logger(), "[bug] Why not find the object cluster!?");
-    return obj_idx;
-  }
 
   return obj_idx;
 }
@@ -236,7 +237,7 @@ void ObjectMap2D::updateObjectBestLabel(int obj_idx)
   for (int label = 0; label < (int)objects_[obj_idx].clouds_.size(); label++) {
     auto obs_sum = objects_[obj_idx].observation_cloud_sums_[label];
     auto score = objects_[obj_idx].confidence_scores_[label];
-    int func_score = obs_sum * score;  // Combined reliability metric
+    double func_score = obs_sum * score;  // Combined reliability metric
 
     if (func_score > max_func_score) {
       max_func_score = func_score;
@@ -251,6 +252,10 @@ void ObjectMap2D::createNewObjectCluster(
 {
   int label = detected_object.label;
 
+  if (cells.empty() || !detected_object.cloud || detected_object.cloud->points.empty() ||
+      label < 0 || label >= 5)
+    return;
+
   // Initialize new object cluster with unique ID
   ObjectCluster obj;
   obj.id_ = (int)objects_.size();
@@ -260,7 +265,6 @@ void ObjectMap2D::createNewObjectCluster(
   obj.best_label_ = -1;
 
   // Process spatial cells and establish grid associations
-  std::vector<Eigen::Vector2d> real_new_cells;
   for (auto cell : cells) {
     int adr = toAdr(cell);
     object_indexs_[adr] = obj.id_;  // Associate grid cell with object
@@ -323,15 +327,24 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     const std::vector<Eigen::Vector2d>& new_cells, const DetectedObject& detected_object)
 {
   int label = detected_object.label;
-  const auto last_objects = objects_;
-
+  if (merged_object_id < 0 || merged_object_id >= static_cast<int>(objects_.size()) ||
+      new_cells.empty() || !detected_object.cloud || detected_object.cloud->points.empty() ||
+      label < 0 || label >= 5)
+    return;
   ObjectCluster& merged_object = objects_[merged_object_id];
+  // Only the previous weight and score participate in confidence fusion.
+  const auto& previous = merged_object.clouds_[label];
+  const int last_total = previous ? static_cast<int>(previous->size()) : 0;
+  const double last_total_confidence = merged_object.confidence_scores_[label];
   std::vector<Eigen::Vector2d> real_new_cells;
 
   // Process new spatial cells for integration
   for (auto new_cell : new_cells) {
     int adr = toAdr(new_cell);
-    object_indexs_[adr] = merged_object_id;  // Associate with this object cluster
+    // A mask spanning two objects must not silently steal cells from the other cluster.
+    if (object_indexs_[adr] >= 0 && object_indexs_[adr] != merged_object_id)
+      continue;
+    object_indexs_[adr] = merged_object_id;
 
     // Add only genuinely new cells to avoid duplicates
     if (!merged_object.visited_.count(adr)) {
@@ -367,7 +380,7 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
           merged_object.good_cells_.push_back(cell);
       }
     }
-    RCLCPP_ERROR(node_->get_logger(), "merged_object good cells size = %ld", merged_object.good_cells_.size());
+    RCLCPP_DEBUG(node_->get_logger(), "merged_object good cells size = %ld", merged_object.good_cells_.size());
   }
 
   // Recompute spatial properties
@@ -439,13 +452,6 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     merged_object.observation_cloud_sums_[label] += detected_object.cloud->points.size();
 
     // Prepare confidence fusion parameters
-    int last_total = 0;
-    double last_total_confidence = 0.0;
-    if (last_objects[merged_object_id].clouds_[label] &&
-        !last_objects[merged_object_id].clouds_[label]->points.empty()) {
-      last_total = last_objects[merged_object_id].clouds_[label]->points.size();
-      last_total_confidence = last_objects[merged_object_id].confidence_scores_[label];
-    }
     int now_observation = detected_object.cloud->points.size();
     double now_confidence = detected_object.score;
     int now_total = merged_object.clouds_[label]->points.size();
@@ -482,6 +488,8 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
 double ObjectMap2D::fusionConfidenceScore(
     int total_num_last, double c_last, int n_num_now, double c_now, int total_now, int sum)
 {
+  if (sum <= 0)
+    return std::max(0.0, std::min(1.0, c_now));
   double n_now = (double)n_num_now;
   double w_last, w_now, final_score;
   // Calculate weighted fusion based on observation counts
@@ -512,7 +520,7 @@ void ObjectMap2D::getObjects(
   clusters.clear();
   averages.clear();
   labels.clear();
-  for (auto object : objects_) {
+  for (const auto& object : objects_) {
     clusters.push_back(object.cells_);
     averages.push_back(object.average_);
     labels.push_back(object.best_label_);
@@ -522,7 +530,7 @@ void ObjectMap2D::getObjects(
 void ObjectMap2D::getObjectBoxes(vector<pair<Eigen::Vector2d, Eigen::Vector2d>>& boxes)
 {
   boxes.clear();
-  for (auto object : objects_) {
+  for (const auto& object : objects_) {
     Vector2d center = (object.box_max2d_ + object.box_min2d_) * 0.5;
     Vector2d scale = object.box_max2d_ - object.box_min2d_;
     boxes.push_back(make_pair(center, scale));
@@ -532,7 +540,7 @@ void ObjectMap2D::getObjectBoxes(vector<pair<Eigen::Vector2d, Eigen::Vector2d>>&
 void ObjectMap2D::getObjectBoxes(vector<pair<Eigen::Vector3d, Eigen::Vector3d>>& boxes)
 {
   boxes.clear();
-  for (auto object : objects_) {
+  for (const auto& object : objects_) {
     Vector3d center = (object.box_max3d_ + object.box_min3d_) * 0.5;
     Vector3d scale = object.box_max3d_ - object.box_min3d_;
     boxes.push_back(make_pair(center, scale));
@@ -543,7 +551,7 @@ void ObjectMap2D::getObjectBoxes(vector<Vector3d>& bmin, vector<Vector3d>& bmax)
 {
   bmin.clear();
   bmax.clear();
-  for (auto object : objects_) {
+  for (const auto& object : objects_) {
     bmin.push_back(object.box_min3d_);
     bmax.push_back(object.box_max3d_);
   }
@@ -555,7 +563,7 @@ void ObjectMap2D::getAllConfidenceObjectClouds(
   object_clouds.reset(new pcl::PointCloud<pcl::PointXYZ>());
 
   // Extract high-confidence object cells
-  for (auto object : objects_) {
+  for (const auto& object : objects_) {
     if (object.confidence_scores_[0] >= min_confidence_) {
       for (auto cell : object.good_cells_) {
         pcl::PointXYZ point;
@@ -568,102 +576,47 @@ void ObjectMap2D::getAllConfidenceObjectClouds(
   }
 }
 
+vector<ObjectMap2D::Candidate> ObjectMap2D::candidates(Selection selection)
+{
+  vector<const ObjectCluster*> ranked;
+  ranked.reserve(objects_.size());
+  for (const auto& object : objects_) {
+    // Even the broadest search is restricted to clusters seen as the target.
+    // An alternative label alone must never create a goal.
+    if (object.good_cells_.empty())
+      continue;
+    if (selection == Selection::Confident && (object.best_label_ != 0 || !isConfidenceObject(object)))
+      continue;
+    if (selection == Selection::Possible && object.confidence_scores_[0] <= 0.01)
+      continue;
+    ranked.push_back(&object);
+  }
+  std::stable_sort(ranked.begin(), ranked.end(), [](const auto* a, const auto* b) {
+    return a->confidence_scores_[0] > b->confidence_scores_[0];
+  });
+
+  vector<Candidate> result;
+  result.reserve(ranked.size());
+  for (const auto* object : ranked) {
+    auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    cloud->reserve(object->good_cells_.size());
+    for (const auto& cell : object->good_cells_)
+      cloud->push_back(pcl::PointXYZ(cell.x(), cell.y(), 0.0f));
+    result.push_back({object->id_, std::move(cloud)});
+  }
+  return result;
+}
+
+// Keep the original cloud-only interface for clients that only visualize candidates.
 void ObjectMap2D::getTopConfidenceObjectCloud(
     vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>>& top_object_clouds,
     bool limited_confidence, bool extreme)
 {
   top_object_clouds.clear();
-  vector<ObjectCluster> top_objects;
-
-  // Confidence filtering strategy
-  // TODO: May need logic adjustment for relaxed no limited_confidence conditions
-  if (!limited_confidence) {
-    // Include all objects without confidence filtering
-    for (auto object : objects_) top_objects.push_back(object);
-
-    // Sort by confidence score in descending order
-    std::sort(
-        top_objects.begin(), top_objects.end(), [](const ObjectCluster& a, const ObjectCluster& b) {
-          return a.confidence_scores_[0] > b.confidence_scores_[0];
-        });
-
-    // Extract point clouds for top-ranked objects
-    for (auto top_obj : top_objects) {
-      if (top_obj.confidence_scores_[0] <= 0.01)
-        break;  // Skip extremely low confidence objects
-
-      pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> top_object_cloud;
-      top_object_cloud.reset(new pcl::PointCloud<pcl::PointXYZ>());
-
-      for (auto cell : top_obj.good_cells_) {
-        pcl::PointXYZ point;
-        point.x = cell(0);
-        point.y = cell(1);
-        point.z = 0;
-        top_object_cloud->push_back(point);
-      }
-      top_object_clouds.push_back(top_object_cloud);
-    }
-
-    // Fallback for extreme mode when no high-confidence objects exist
-    if (extreme && top_object_clouds.empty()) {
-      pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> others_object_cloud;
-      others_object_cloud.reset(new pcl::PointCloud<pcl::PointXYZ>());
-
-      // Include all object cells regardless of confidence
-      for (auto object : objects_) {
-        for (auto cell : object.cells_) {
-          pcl::PointXYZ point;
-          point.x = cell(0);
-          point.y = cell(1);
-          point.z = 0;
-          others_object_cloud->push_back(point);
-        }
-      }
-      top_object_clouds.push_back(others_object_cloud);
-    }
-  }
-  else {
-    // Apply confidence filtering with functional scoring
-    for (auto object : objects_) {
-      int max_func_score = 0, best_label = -1;
-
-      // Find best label using functional score (observation count * confidence)
-      for (int label = 0; label < (int)object.clouds_.size(); label++) {
-        auto obs_sum = object.observation_cloud_sums_[label];
-        auto score = object.confidence_scores_[label];
-        int func_score = obs_sum * score;
-        if (func_score > max_func_score) {
-          max_func_score = func_score;
-          best_label = label;
-        }
-      }
-
-      // Include only high-confidence objects with primary label (0)
-      if (best_label == 0 && isConfidenceObject(object))
-        top_objects.push_back(object);
-    }
-
-    // Sort filtered objects by confidence
-    std::sort(
-        top_objects.begin(), top_objects.end(), [](const ObjectCluster& a, const ObjectCluster& b) {
-          return a.confidence_scores_[0] > b.confidence_scores_[0];
-        });
-
-    // Extract point clouds from filtered objects
-    for (auto top_obj : top_objects) {
-      pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>> top_object_cloud;
-      top_object_cloud.reset(new pcl::PointCloud<pcl::PointXYZ>());
-      for (auto cell : top_obj.good_cells_) {
-        pcl::PointXYZ point;
-        point.x = cell(0);
-        point.y = cell(1);
-        point.z = 0;
-        top_object_cloud->push_back(point);
-      }
-      top_object_clouds.push_back(top_object_cloud);
-    }
-  }
+  const auto filter = limited_confidence ? Selection::Confident :
+      (extreme ? Selection::AnyTarget : Selection::Possible);
+  for (auto& candidate : candidates(filter))
+    top_object_clouds.push_back(std::move(candidate.cloud));
 }
 
 bool ObjectMap2D::isConfidenceObject(const ObjectCluster& obj)
