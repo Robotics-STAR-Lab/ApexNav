@@ -46,7 +46,7 @@ class HabitatVelControlNode(Node):
         self.pub_timer = None
 
         # Publishers
-        self.itm_score_pub = self.create_publisher(Float64, "/blip2/cosine_score", qos)
+        self.itm_score_pub = self.create_publisher(Float64, "/clip/cosine_score", qos)
         self.confidence_threshold_pub = self.create_publisher(
             Float64, "/detector/confidence_threshold", qos)
         self.label_pub = self.create_publisher(String, "/detector/label", 1)
@@ -118,7 +118,7 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
     )
 
     cfg = patch_config(cfg)
-    env_count = cfg.test_epi_num
+    env_count = 0 if cfg.test_epi_num == -1 else cfg.test_epi_num
     print(env_count)
     cfg_rgb_sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.rgb_sensor
 
@@ -161,9 +161,9 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
     vel_control.ang_vel_is_local = True
 
     print("Environment creation successful")
-    while env_count:
-        env.current_episode = next(env.episode_iterator)
-        env_count -= 1
+    if not 0 <= env_count < len(env.episodes):
+        raise ValueError("Requested episode is outside the dataset")
+    env.current_episode = env.episodes[env_count]
     observations = env.reset()
     observations["rgb"] = transform_rgb_bgr(observations["rgb"])
 

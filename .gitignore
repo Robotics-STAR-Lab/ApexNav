@@ -23,9 +23,10 @@ log/
 # Personal notes
 ROS2STUDY.md
 
-yolov7
 traced_model.pt
-GroundingDINO
+mobileclip_blt.ts
+ViT-B-32.pt
+yoloe-11l-seg.pt
 habitat-lab
 
 # src/planner/utils/lkh_mtsp_solver/LKH/LKH

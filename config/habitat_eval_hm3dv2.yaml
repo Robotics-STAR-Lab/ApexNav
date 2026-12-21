@@ -40,14 +40,11 @@ habitat:
             normalize_depth: true
 
 detector:
-  yolo:
-    confidence_threshold_yolo: 0.3
-    iou_threshold_yolo: 0.5
+  yoloe:
+    weights: data/yoloe-11l-seg.pt
+    confidence_threshold: 0.3
+    iou_threshold: 0.5
     agnostic_nms: True
-
-  groundingDINO:
-    confidence_threshold_dino: 0.40
-    text_threshold: 0.25
 
 llm:
   llm_answer_path: llm/answers/llm_answer_hm3d.txt
@@ -59,5 +56,5 @@ llm:
 record_file_name: "record.txt"
 continue_file_name: "continue.txt"
 need_video: false
-video_output_path: "videos/test_hm3dv2_{split}"
+video_output_path: "videos/lite_hm3dv2_{split}"
 test_epi_num: -1

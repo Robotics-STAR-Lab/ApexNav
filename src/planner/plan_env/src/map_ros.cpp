@@ -188,7 +188,7 @@ void MapROS::init()
       "/detector/clouds_with_scores", 10,
       std::bind(&MapROS::detectedObjectCloudCallback, this, std::placeholders::_1));
   itm_score_sub_ = node_->create_subscription<std_msgs::msg::Float64>(
-      "/blip2/cosine_score", 10,
+      "/clip/cosine_score", 10,
       std::bind(&MapROS::itmScoreCallback, this, std::placeholders::_1));
 
   // Setup synchronized subscribers for depth image and pose data

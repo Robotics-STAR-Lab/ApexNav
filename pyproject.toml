@@ -8,36 +8,39 @@ version = "0.1"
 authors = [
     {name = "Zager-Zhang"},
 ]
-description = "ApexNav"
+description = "ApexNav Lite for ROS 2 Jazzy"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "numba == 0.60.0",
-    "rospkg == 1.5.1",
-    "numpy == 1.23.5",
-    "flask == 3.0.3",
-    "seaborn == 0.13.2",
-    "open3d == 0.18.0",
-    "transformers == 4.43.2",
-    "timm == 0.4.12",
-    "prettytable >= 3.12.0",
-    "opencv-python == 4.6.0.66",
-    "moviepy == 1.0.3",
-    "mobile_sam @ git+https://github.com/ChaoningZhang/MobileSAM.git",
-    "groundingdino @ git+https://github.com/IDEA-Research/GroundingDINO.git",
-    "ultralytics==8.3.39",
-    "fastapi==0.111.1",
-    "uvicorn==0.30.3",
-    "modelscope==1.16.1",
-    "accelerate==0.32.1",
-    "openai>=1.58.1",
-    "habitat2ros @ file:./habitat2ros",
-    "ollama",
+    "numpy==1.23.5",
+    "opencv-python==4.6.0.66",
+    "pillow>=9.0.0",
+    "Flask>=3,<4",
+    "requests>=2.27",
+    "tqdm>=4.64",
+    "PyYAML>=5.3.1",
+    "hydra-core>=1.2,<1.4",
 ]
 
 [project.optional-dependencies]
+models = [
+    "ultralytics==8.3.209",
+    "clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40",
+]
+llm = ["openai>=1.58.1", "ollama"]
 dev = [
     "pre-commit >= 3.1.1",
     "pytest >= 7.2.1",
     "pytest-cov >= 4.0.0",
 ]
+
+[tool.setuptools]
+py-modules = ["params", "habitat_evaluation"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["basic_utils*", "habitat2ros*", "llm*", "vlm*", "config", "apexnav_eval*"]
+
+[tool.setuptools.package-data]
+"llm" = ["answers/llm_answer_*.txt"]
+"config" = ["*.yaml"]

@@ -95,9 +95,10 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     simulation(root, args.offline)
     if args.models:
-        from model_assets import install_models
-        environment(root, "vlmenv", "3.10", args.offline)
-        install_models(root, checkout, args.offline)
+        from model_assets import CLIP_REVISION, install_weights
+        environment(root, "liteenv", "3.10", args.offline)
+        checkout(root / "CLIP", "ultralytics/CLIP", CLIP_REVISION, args.offline)
+        install_weights(root / "data", args.offline)
 
 
 if __name__ == "__main__":

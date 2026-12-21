@@ -11,10 +11,8 @@ from urllib.request import urlopen
 
 REPO = Path(__file__).resolve().parents[1]
 MODELS = (
-    ("blip2itm", "vlm.itm.blip2itm", 12182),
-    ("gdino", "vlm.detector.grounding_dino", 12181),
-    ("mobile_sam", "vlm.segmentor.sam", 12183),
-    ("yolov7", "vlm.detector.yolov7", 12184),
+    ("clipitm", "vlm.itm.clipitm", 12182),
+    ("yoloe", "vlm.detector.yoloe", 12184),
 )
 
 
@@ -56,12 +54,13 @@ def healthy(name, port):
 
 
 def start_models(stack, root, run, reuse):
-    env = dict(os.environ, TORCH_HOME=str(root / "torch"), HF_HOME=str(root / "huggingface"),
-               TRANSFORMERS_OFFLINE="1", HF_HUB_OFFLINE="1", MKL_NUM_THREADS="2",
-               OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1")
-    env["PYTHONPATH"] = os.pathsep.join(map(str, [
-        REPO, root / "lib", root / "MobileSAM", root / "GroundingDINO", root / "yolov7",
-    ]))
+    # Keep this independent of the Habitat and full ApexNav environments.
+    data = root / "data"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (REPO, root / "CLIP"))),
+               YOLOE_WEIGHTS=str(data / "yoloe-11l-seg.pt"),
+               CLIP_MODEL_NAME=str(data / "ViT-B-32.pt"),
+               YOLO_CONFIG_DIR=str(root), YOLO_AUTOINSTALL="false", YOLO_OFFLINE="true",
+               MKL_NUM_THREADS="2", OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1")
     children = []
     for name, module, port in MODELS:
         if reuse:
@@ -70,10 +69,10 @@ def start_models(stack, root, run, reuse):
             continue
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", port)) == 0:
-                raise RuntimeError(f"Port {port} in use. To reuse all four servers use --reuse-models.")
+                raise RuntimeError(f"Port {port} in use. To reuse both Lite servers use --reuse-models.")
         log = stack.enter_context((run / f"{name}.log").open("wb"))
-        process = subprocess.Popen([root / "vlmenv/bin/python", "-u", "-m", module],
-                                   env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT,
+        process = subprocess.Popen([root / "liteenv/bin/python", "-u", "-m", module],
+                                   env=env, cwd=data, stdout=log, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         stack.callback(stop_process, process)
         children.append((name, process))

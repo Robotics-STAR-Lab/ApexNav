@@ -9,12 +9,7 @@ environment and the Habitat simulator before running this example.
 
 ## Quick Start
 
-> **Note:** All 6 processes below must run in separate terminals with the conda environment and ROS2 sourced:
-> ```bash
-> conda activate apexnav_ros2
-> source /opt/ros/jazzy/setup.bash
-> source install/setup.bash
-> ```
+Run the two perception servers in the Lite model environment. For the other four terminals use a ROS 2 environment with the required Python and Habitat packages. Launch the controller only in an isolated simulation or after reviewing the robot-specific safety settings.
 
 ### ROS2 Build
 ```bash
@@ -24,42 +19,39 @@ source install/setup.bash
 ```
 
 ### Step 1: Run VLM Servers
-Start each server in a separate terminal (4 terminals total):
+Use one terminal per model, from the repository root. The commands below use the cache created by `tools/setup_python.py --models`.
+
 ```bash
+# In each of terminals 1 and 2
+ROOT="${APEXNAV_HOME:-$HOME/.cache/apexnav-dev}"
+export PYTHONPATH="$PWD:$ROOT/CLIP"
 # Terminal 1
-python -m vlm.detector.grounding_dino --port 12181
-
+"$ROOT/liteenv/bin/python" -m vlm.itm.clipitm --model-name "$ROOT/data/ViT-B-32.pt"
 # Terminal 2
-python -m vlm.itm.blip2itm --port 12182
-
-# Terminal 3
-python -m vlm.segmentor.sam --port 12183
-
-# Terminal 4
-python -m vlm.detector.yolov7 --port 12184
+"$ROOT/liteenv/bin/python" -m vlm.detector.yoloe --weights "$ROOT/data/yoloe-11l-seg.pt"
 ```
 
 ### Step 2: Launch RViz Visualization
 ```bash
-# Terminal 5
+# Terminal 3
 ros2 launch exploration_manager rviz_traj.launch.py
 ```
 
 ### Step 3: Launch ApexNav Main Algorithm
 ```bash
-# Terminal 6
+# Terminal 4
 ros2 launch exploration_manager exploration_traj.launch.py
 ```
 
 ### Step 4: Run Habitat Simulator
 ```bash
-# Terminal 7
+# Terminal 5
 python habitat_vel_control.py
 ```
 
 ### Step 5: Run Real-world Test Node
 ```bash
-# Terminal 8
+# Terminal 6
 python ./real_world_test_example/real_world_test_habitat.py
 ```
 

@@ -69,6 +69,10 @@ def str_to_bool_arr(s: str, shape: tuple) -> np.ndarray:
 def image_to_str(img_np: np.ndarray, quality: float = 90.0) -> str:
     if not isinstance(img_np, np.ndarray) or img_np.ndim not in (2, 3):
         raise ValueError("Image must be a 2D or 3D numpy array")
+    if img_np.ndim == 3:
+        if img_np.shape[2] != 3:
+            raise ValueError("Expected RGB image")
+        img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
     quality_int = max(0, min(100, int(quality)))
     retval, buffer = cv2.imencode(
         ".jpg", img_np, [int(cv2.IMWRITE_JPEG_QUALITY), quality_int]
@@ -87,7 +91,7 @@ def str_to_image(img_str: str) -> np.ndarray:
     img_np = cv2.imdecode(img_arr, cv2.IMREAD_ANYCOLOR)
     if img_np is None:
         raise ValueError("OpenCV could not decode the image")
-    return img_np
+    return cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB) if img_np.ndim == 3 else img_np
 
 
 def send_request(url: str, retries: int = 3, **kwargs: Any) -> dict:

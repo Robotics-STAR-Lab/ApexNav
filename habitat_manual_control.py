@@ -41,6 +41,8 @@ import habitat
 from habitat.config.default import patch_config
 from habitat.config.default_structured_configs import (
     CollisionsMeasurementConfig,
+    HabitatConfigPlugin,
+    register_hydra_plugin,
     FogOfWarConfig,
     TopDownMapMeasurementConfig,
 )
@@ -88,7 +90,7 @@ class HabitatManualNode(Node):
         self.pub_timer = None
 
         # Publishers
-        self.itm_score_pub = self.create_publisher(Float64, "/blip2/cosine_score", qos)
+        self.itm_score_pub = self.create_publisher(Float64, "/clip/cosine_score", qos)
         self.cld_with_score_pub = self.create_publisher(
             MultipleMasksWithConfidence, "/detector/clouds_with_scores", qos)
         self.confidence_threshold_pub = self.create_publisher(
@@ -207,10 +209,9 @@ def main(cfg: DictConfig, node: HabitatManualNode) -> None:
     env = habitat.Env(cfg)
     print("Environment creation successful")
 
-    # Skip episodes to reach the desired starting index
-    while env_count:
-        env.current_episode = next(env.episode_iterator)
-        env_count -= 1
+    if not 0 <= env_count < len(env.episodes):
+        raise ValueError("Requested episode is outside the dataset")
+    env.current_episode = env.episodes[env_count]
     observations = env.reset()
     observations["rgb"] = transform_rgb_bgr(observations["rgb"])
 
@@ -295,7 +296,7 @@ def main(cfg: DictConfig, node: HabitatManualNode) -> None:
 
         # Generate and publish object point clouds
         obj_point_cloud_list = get_object_point_cloud(
-            cfg, observations, object_masks_list, node
+            cfg, {**observations, "camera_pitch": camera_pitch}, object_masks_list, node
         )
 
         cld_with_score_msg.point_clouds = obj_point_cloud_list
@@ -317,6 +318,7 @@ if __name__ == "__main__":
         node = HabitatManualNode()
         dataset, overrides = _parse_dataset_arg()
         cfg_name = f"habitat_eval_{dataset}"
+        register_hydra_plugin(HabitatConfigPlugin)
         with initialize(version_base=None, config_path="config"):
             cfg = compose(config_name=cfg_name, overrides=overrides)
         main(cfg, node)

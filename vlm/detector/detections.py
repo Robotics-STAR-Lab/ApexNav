@@ -3,6 +3,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
+
 def _array(data):
     if hasattr(data, "detach"):
         data = data.detach().cpu().numpy()
@@ -22,6 +23,7 @@ class ObjectDetections:
         phrases: List[str],
         image_source: Optional[np.ndarray],
         fmt: str = "cxcywh",
+        masks: Optional[List[Optional[np.ndarray]]] = None,
     ):
         self.image_source = image_source
         boxes = _array(boxes)
@@ -40,7 +42,14 @@ class ObjectDetections:
             raise ValueError(f"Unsupported bounding box format: {fmt}")
         self.boxes = boxes
         self.logits = logits
-        self.phrases = phrases
+        self.phrases = list(phrases)
+        self.masks = [None] * len(phrases) if masks is None else list(masks)
+        if len(self.masks) != len(self.phrases):
+            raise ValueError("Expected one mask per detection")
+        for mask in self.masks:
+            if mask is not None and (mask.ndim != 2 or
+                    (image_source is not None and mask.shape != image_source.shape[:2])):
+                raise ValueError("Mask dimensions must match the source image")
         self._annotated_frame: Optional[np.ndarray] = None
 
     @property
@@ -98,6 +107,7 @@ class ObjectDetections:
         self.boxes = self.boxes[keep]
         self.logits = self.logits[keep]
         self.phrases = [p for i, p in enumerate(self.phrases) if keep[i]]
+        self.masks = [m for i, m in enumerate(self.masks) if keep[i]]
         self._annotated_frame = None
 
     def to_json(self) -> dict:
@@ -133,6 +143,7 @@ class ObjectDetections:
             logits=np.asarray(json_dict["logits"]),
             phrases=json_dict["phrases"],
             fmt="xyxy",
+            masks=json_dict.get("masks"),
         )
 
 

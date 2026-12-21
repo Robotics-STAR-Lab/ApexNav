@@ -1,6 +1,6 @@
-# Ubuntu 24.04 上运行 ApexNav
+# Ubuntu 24.04 上运行 ApexNav Lite
 
-本分支基于 [romaster93](https://github.com/romaster93) 的 [ROS 2 Jazzy 移植版](https://github.com/Robotics-STAR-Lab/ApexNav/tree/1ec9d155fc972fb8a139bd57f43b65247237601e)，支持在 Ubuntu 24.04 上运行 HM3Dv2 ObjectNav 评测。ROS 1 Noetic 版本见 [main 分支](https://github.com/Robotics-STAR-Lab/ApexNav/tree/main)。
+本分支将 [TracyLucia 的轻量感知实现](https://github.com/Robotics-STAR-Lab/ApexNav/pull/42) 接入 [ROS 2 Jazzy 版 ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-latest)。Jazzy 最初由 [romaster93](https://github.com/romaster93) 移植。ROS 1 Noetic 轻量版见 [Lite-Apexnav](https://github.com/Robotics-STAR-Lab/ApexNav/tree/Lite-Apexnav)。
 
 ## 1. 环境分工
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | ROS 2 | Ubuntu 24.04、Jazzy、Python 3.12、C++17 | 地图、规划、消息服务和控制器 |
 | Habitat | 宿主机的独立 Python 3.9 环境 | Habitat-Sim 0.3.1 和 Habitat-Lab，执行动作并计算结果 |
-| 模型 | 宿主机的独立 Python 3.10 环境 | BLIP2、YOLOv7、GroundingDINO、MobileSAM |
+| 模型 | 宿主机的独立 Python 3.10 环境 | YOLOE-11L 实例分割、MobileCLIP 类别编码与 CLIP ViT-B/32 图文匹配 |
 
 这套分工让各进程分别使用自己适配的 Python 扩展。ROS 2 容器运行时使用独立网络，仿真通过挂载的本地套接字与容器通信。仿真和模型需要宿主机上的 NVIDIA 驱动、CUDA 兼容性及 EGL 渲染支持。实际验证设备为桌面 RTX 4080 16 GB。无显示器模式也需要可用的渲染设备。
 
@@ -29,12 +29,12 @@ python3 tools/jazzy.py test
 - 已有对应镜像和完整缓存时，可用 `python3 tools/setup_python.py --offline --models` 复核已有缓存和依赖。重新准备模型时应先关闭本项目的推理服务。
 - `APEXNAV_HOME` 默认指向 `~/.cache/apexnav-dev`。改用其他缓存根目录时，在环境准备和运行中保持相同设置。已有 `data` 会被保留，检查它是否指向预期目录。可用 `python3 tools/prepare_hm3dv2.py --data data` 单独安装公开样例。
 - 只运行语义诊断时，环境准备可以省略 `--models`。离线方式依赖已有的 Python 解释器、uv 缓存或本地 wheel、Git 检出目录和数据包。uv 使用的镜像源要与填充缓存时一致。
-- `tools/setup_python.py` 固定 Habitat 及模型仓库的版本，校验公开数据和权重的 SHA-256。推理依赖在缓存目录的 `lib` 子目录内调整导入。GroundingDINO 可使用 PyTorch 实现的注意力运算。模型仓库、权重和场景均不提交到 Git。
+- `tools/setup_python.py` 固定 Habitat 及模型仓库的版本，校验公开数据和权重的 SHA-256。Lite 模型使用独立的 `liteenv`。三个权重文件分别是 `yoloe-11l-seg.pt`、`mobileclip_blt.ts` 和 `ViT-B-32.pt`。模型仓库、权重和场景均不提交到 Git。
 - `tools/jazzy.py test` 会编译并运行 C++ 和 ROS 2 集成测试。单独构建用 `python3 tools/jazzy.py build`。修改 C++、ROS 消息或启动配置后先重新构建，再使用 `--no-build`。若目录曾在不同路径直接运行 colcon，使用干净工作区避免复用旧的绝对路径缓存。
 
 ## 3. 完整回合与录像
 
-以下命令选取公开场景中从零开始计数的第 2 号找床任务。一次执行会启动 ROS 2 规划器、本地通信桥和四个模型服务，等待就绪后运行 Habitat，并在结束时关闭本次启动的服务。
+以下命令选取公开场景中从零开始计数的第 2 号找床任务。一次执行会启动 ROS 2 规划器、本地通信桥和两个模型服务，等待就绪后运行 Habitat，并在结束时关闭本次启动的服务。
 
 ```bash
 python3 tools/jazzy.py run --no-build --perception models \
@@ -44,7 +44,9 @@ python3 -m apexnav_eval.verify outputs/smoke
 
 打开 `outputs/smoke/00002.mp4` 查看录像。视频帧数应比动作数多一。默认场景为 `GLAQ4DNUx5U`。指定其他场景时传入 `--scene 场景ID`，可重复使用。索引取决于选中的任务列表，跨场景对比时同时检查场景、类别、任务 ID 和起点指纹。
 
-HM3Dv2 默认使用 `cache_only`，直接从 `llm/answers/llm_answer_hm3d.txt` 读取六类目标对应的房间和易混淆物体提示，无需在线大语言模型。服务只监听本机，端口为 12181 至 12184。已有自管服务时用 `--reuse-models` 校验服务类型并复用，运行脚本只会关闭自己启动的服务。
+HM3Dv2 默认使用 `cache_only`，直接从 `llm/answers/llm_answer_hm3d.txt` 读取六类目标对应的房间和易混淆物体提示，无需在线大语言模型。服务只监听本机，CLIP 用 12182 端口，YOLOE 用 12184 端口。已有自管服务时用 `--reuse-models` 校验服务类型并复用，运行脚本只会关闭自己启动的服务。
+
+YOLOE 与 CLIP 接收同一帧的 RGB 图像。进入 YOLOE 的 NumPy 接口前转换为 BGR，分割掩码直接还原到相机图像大小。目标别名共享编号 0，去重后的相似物体使用编号 1 至 4。默认最多执行 500 个动作，只有主动 STOP 且距目标严格小于 0.2 米才记成功。
 
 ## 4. 运行整个公开场景并对照
 

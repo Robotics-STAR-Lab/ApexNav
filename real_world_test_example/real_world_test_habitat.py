@@ -81,7 +81,7 @@ class RealWorldNode(Node):
         self.confidence_threshold_pub_ = self.create_publisher(
             Float64, "/detector/confidence_threshold", qos)
         self.itm_score_pub_ = self.create_publisher(
-            Float64, "/blip2/cosine_score", qos)
+            Float64, "/clip/cosine_score", qos)
         self.cld_with_score_pub_ = self.create_publisher(
             MultipleMasksWithConfidence, "/detector/clouds_with_scores", qos)
         self.detect_img_pub_ = self.create_publisher(

@@ -29,7 +29,7 @@ def source_fingerprint(root):
     """Identify code and model configuration independently of Git worktree state."""
     root = Path(root)
     sources = {root / name for name in ("habitat_evaluation.py", "params.py", "tools/model_assets.py",
-                                       "tools/prepare_model_imports.py")}
+                                       "tools/local_processes.py")}
     for folder in ("apexnav_eval", "basic_utils", "habitat2ros", "llm", "vlm", "src", "requirements/jazzy"):
         for path in (root / folder).rglob("*"):
             if path.is_file() and (path.suffix in {".py", ".h", ".hpp", ".cpp", ".c", ".srv", ".msg", ".yaml"}
