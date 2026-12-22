@@ -42,6 +42,29 @@ source ./devel/setup.bash && python ./real_world_test_example/real_world_test_ha
 ```
 
 
+### Camera inputs and checks
+
+Use the simulation on an isolated ROS network. The supplied velocity controller
+moves the agent on the Habitat navigation mesh and does not require Bullet.
+Wait for the initial sweep, the map and the detection image before starting
+exploration. The demo stops applying a command after 0.5 seconds without an
+update (`cmd_vel_timeout`). Odometry reports the measured motion after collision
+filtering. The detector reads `llm/answers/llm_answer_hm3d.txt` by default.
+Set `use_llm=false` to use `fallback_threshold` without looking up a target.
+
+For a physical camera, stop the simulator first. Start the perception node
+with `metric_depth_topic=/camera/depth/image_raw`, replacing the topic with
+your registered depth stream. The node converts `16UC1` millimetres or
+`32FC1` metres to normalized `32FC1` on `/habitat/camera_depth` once, retaining
+the acquisition timestamp. Both mapping and detection subscribe to this output.
+Do not also remap raw depth directly to the mapper. Use the same resolution,
+intrinsics and range for both consumers. The example assumes a 640 × 480
+centred pinhole camera with square pixels, 79° horizontal field of view and
+a 0–5 m range. Check that a 2 m surface produces a normalized depth of 0.4.
+Provide aligned RGB8 or BGR8 and world-frame optical poses within 10 ms of
+each depth frame. Check the extrinsics and the robot's own stop mechanism
+before connecting a base controller.
+
 ### Visualization with RViz
 
 <p align="center" style="font-size: 1.0em;">
@@ -52,7 +75,9 @@ source ./devel/setup.bash && python ./real_world_test_example/real_world_test_ha
 
 #### Manually Set Goal in RViz
 
-You can use RViz's *<strong>"2D Pose Estimate"</strong>* tool to set a target pose so the robot can navigate to a specified location.
+After the initial sweep, select **2D Pose Estimate** (`/initialpose`).
+Click a clear spot on the map more than 0.2 m from the robot and drag
+to set the final heading. Leave autonomous exploration off for this test.
 
 <p align="center" style="font-size: 1.0em;">
   <a href="">
@@ -63,7 +88,8 @@ You can use RViz's *<strong>"2D Pose Estimate"</strong>* tool to set a target po
 
 #### Autonomous Object Navigation
 
-You can use RViz's *<strong>"2D Nav Goal"</strong>* tool to start autonomous exploration.
+Select **2D Nav Goal** (`/move_base_simple/goal`) and drag on the map
+to start autonomous exploration. The planner chooses the destination.
 
 <p align="center" style="font-size: 1.0em;">
   <a href="">
