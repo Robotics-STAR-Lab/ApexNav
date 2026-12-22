@@ -24,9 +24,11 @@
     <a href="https://ieeexplore.ieee.org/document/11150727"><img alt="Paper" src="https://img.shields.io/badge/Paper-IEEE-blue"/></a>
     <a href="https://arxiv.org/abs/2504.14478"><img alt="Paper" src="https://img.shields.io/badge/Paper-arXiv-red"/></a>
     <a href='https://robotics-star.com/ApexNav'><img src='https://img.shields.io/badge/Project_Page-ApexNav-green' alt='Project Page'></a>
-    <a href="https://github.com/Robotics-STAR-Lab/ApexNav/tree/Lite-Apexnav">
-      <img alt="Lite Version" src="https://img.shields.io/badge/Code-Lightweight%20Version-orange"/>
-    </a>
+    <br>
+    <a href="https://github.com/Robotics-STAR-Lab/ApexNav/tree/main"><img alt="ROS 1 Noetic Standard" src="https://img.shields.io/badge/ROS_1_Noetic-Standard-0969DA"/></a>
+    <a href="https://github.com/Robotics-STAR-Lab/ApexNav/tree/Lite-Apexnav"><img alt="ROS 1 Noetic Lite" src="https://img.shields.io/badge/ROS_1_Noetic-Lite-C45100"/></a>
+    <a href="https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-latest"><img alt="ROS 2 Jazzy Standard" src="https://img.shields.io/badge/ROS_2_Jazzy-Standard-0969DA"/></a>
+    <a href="https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-lite"><img alt="ROS 2 Jazzy Lite" src="https://img.shields.io/badge/ROS_2_Jazzy-Lite-C45100"/></a>
 <br>
 <br>
 
@@ -47,7 +49,7 @@
 - **[21/12/2026]** 🚀 We used **Codex** to update and fix bugs in the [ROS 1](https://github.com/Robotics-STAR-Lab/ApexNav/tree/main) and [ROS 1 Lite](https://github.com/Robotics-STAR-Lab/ApexNav/tree/Lite-Apexnav) versions of ApexNav. We also released the [ROS 2](https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-latest) and [ROS 2 Lite](https://github.com/Robotics-STAR-Lab/ApexNav/tree/ros2-jazzy-lite) branches.
 - **[27/04/2026]** 🌟 Thanks to [TracyLucia](https://github.com/TracyLucia) for contributing the [first lightweight version of ApexNav](https://github.com/Robotics-STAR-Lab/ApexNav/pull/42).
 - **[10/02/2026]** Thanks to [romaster93](https://github.com/romaster93) for the original ROS 2 port (`ros2-jazzy` is no longer in use).
-- **[10/12/2025]**: ApexNav released real world test example code. Check out the [Real World README](./real_world_test_example/README.md) for more details.
+- **[10/12/2025]** ApexNav released example code for real-world testing. See the [README](./real_world_test_example/README.md) for details.
 - **[07/09/2025]**: ApexNav has been published in the Early Access area on [IEEE Xplore](https://ieeexplore.ieee.org/document/11150727).
 - **[22/08/2025]**: Release the main algorithm of ApexNav.
 - **[18/08/2025]**: ApexNav is conditionally accepted to RA-L 2025.
