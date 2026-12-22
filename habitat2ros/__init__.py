@@ -1,1 +1,1 @@
-from . import habitat_publisher
+"""Habitat transport modules. Import ROS-dependent adapters explicitly."""

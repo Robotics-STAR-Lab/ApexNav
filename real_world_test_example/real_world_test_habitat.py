@@ -5,8 +5,6 @@ import os
 import sys
 import rospy
 import numpy as np
-import time
-from cv_bridge import CvBridge
 import message_filters
 import tf.transformations as tft
 
@@ -22,6 +20,7 @@ current_dir = os.path.dirname(os.path.realpath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
 
+from real_world_test_example.camera import depth_image, image_message, rgb_image
 from vlm.utils.get_object_utils import get_object
 from vlm.utils.get_itm_message import get_itm_message_cosine
 from llm.answer_reader.answer_reader import read_answer
@@ -47,16 +46,29 @@ class RealWorldNode:
 
         rospy.init_node("real_world_node", anonymous=False)
 
-        self.bridge = CvBridge()
+        self.label = None
+        self.llm_answer = []
+        self.room = "everywhere"
+        self.fusion_score = float(cfg.fallback_threshold)
+        self.processing_detect = False
+        self.processing_value = False
+        self.sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor
+        if (not self.sensor.normalize_depth or self.sensor.min_depth != 0 or
+                not np.isfinite(self.sensor.max_depth) or self.sensor.max_depth <= 0):
+            raise ValueError("Expected normalized depth with min_depth=0 and positive max_depth")
 
         # Configure subscribers
-        self.rgb_sub_ = message_filters.Subscriber("/habitat/camera_rgb", Image)
-        self.depth_sub_ = message_filters.Subscriber("/habitat/camera_depth", Image)
+        self.rgb_sub_ = message_filters.Subscriber("/habitat/camera_rgb", Image, queue_size=1, buff_size=2**22)
+        self.depth_sub_ = message_filters.Subscriber("/habitat/camera_depth", Image, queue_size=1, buff_size=2**22)
         self.sensor_pose_sub_ = message_filters.Subscriber(
             "/habitat/sensor_pose", Odometry
         )
 
-        rospy.Subscriber("/habitat/odom", Odometry, self.odom_callback, queue_size=10)
+        if cfg.metric_depth_topic:
+            if rospy.resolve_name(cfg.metric_depth_topic) == rospy.resolve_name("/habitat/camera_depth"):
+                raise ValueError("Raw and normalized depth topics must differ")
+            self.depth_pub = rospy.Publisher("/habitat/camera_depth", Image, queue_size=1)
+            rospy.Subscriber(cfg.metric_depth_topic, Image, self.metric_depth, queue_size=1, buff_size=2**22)
 
         # Configure publishers
         self.confidence_threshold_pub_ = rospy.Publisher(
@@ -90,15 +102,6 @@ class RealWorldNode:
         )
         self.sync_value.registerCallback(self.sync_value_callback)
 
-        # Initialize odometry handling
-        self.robot_odom = None
-        self.T_base_camera = None
-        self.odom_stamp = None
-        # Processing flags: ensure we don't start a new processing run
-        # until the previous one finished (rate adapts to available compute)
-        self.processing_detect = False
-        self.processing_value = False
-
         # LLM config (used when label is provided via topic)
         llm_cfg = self.config.llm
         self.llm_answer_path = llm_cfg.llm_answer_path
@@ -107,14 +110,6 @@ class RealWorldNode:
         # same object as the simulation runners and needs the Ollama model name.
         self.llm_client = llm_cfg.llm_client
 
-        # Label will be provided via ROS topic `/detector/label` (std_msgs/String)
-        # Initialize empty/defaults; actual values will be set in `label_callback`.
-        self.label = None
-        self.llm_answer = []
-        self.room = None
-        self.fusion_score = 0.0
-
-        # Subscribe to label topic (published by `habitat_trajectory_test.py`)
         rospy.Subscriber("/detector/label", String, self.label_callback, queue_size=1)
 
         rospy.Timer(rospy.Duration(1.0), self.publish_confidence_threshold)
@@ -133,18 +128,14 @@ class RealWorldNode:
                 # and allow the next synchronized callback to run.
                 return
 
-            rgb_cv = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="rgb8")
-            depth_img = self.bridge.imgmsg_to_cv2(
-                depth_msg, desired_encoding="passthrough"
-            )
-            transform_depth_img = depth_img.astype(np.float32)
-            depth_cv = np.expand_dims(transform_depth_img, axis=-1)
+            rgb_cv = rgb_image(rgb_msg)
+            depth_cv = depth_image(depth_msg)
 
             cld_with_score_msg = MultipleMasksWithConfidence()
             cld_with_score_msg.point_clouds = []
             cld_with_score_msg.confidence_scores = []
             cld_with_score_msg.label_indices = []
-            rospy.loginfo("detect: label: %s", self.label)
+            rospy.logdebug("detect: label: %s", self.label)
             # rospy.loginfo("detect: room: %s", self.room)
 
             # If label not yet received, skip detection until available
@@ -157,8 +148,7 @@ class RealWorldNode:
             )
 
             # Use inverse transform to recover original Habitat observations format
-            sensor = self.config.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor
-            gps, compass, pitch = inverse_habitat_publisher_transform(sensor_pose_msg, sensor.position[1])
+            gps, compass, pitch = inverse_habitat_publisher_transform(sensor_pose_msg, self.sensor.position[1])
 
             observations = {
                 "depth": depth_cv,
@@ -170,12 +160,14 @@ class RealWorldNode:
             obj_point_cloud_list = get_object_point_cloud(
                 self.config, observations, object_masks_list
             )
+            for cloud in obj_point_cloud_list:
+                cloud.header.stamp = depth_msg.header.stamp
             cld_with_score_msg.point_clouds = obj_point_cloud_list
             cld_with_score_msg.confidence_scores = score_list
             cld_with_score_msg.label_indices = label_list
             # Publish the detection image for visualization
             self.detect_img_pub_.publish(
-                self.bridge.cv2_to_imgmsg(detect_img, encoding="rgb8")
+                image_message(Image, rgb_msg.header, detect_img, "rgb8")
             )
 
             # Also publish the detected object clouds with scores so other nodes / RViz can use them
@@ -201,11 +193,11 @@ class RealWorldNode:
                 # If timestamps differ significantly, skip this pair
                 return
 
-            rgb_cv = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="rgb8")
+            rgb_cv = rgb_image(rgb_msg)
             # rospy.loginfo("value: room: %s", self.room)
 
             cosine = get_itm_message_cosine(rgb_cv, self.label, self.room)
-            rospy.loginfo("value: Computed cosine score: %.3f", cosine)
+            rospy.logdebug("value: Computed cosine score: %.3f", cosine)
             itm_score_msg = Float64()
             itm_score_msg.data = cosine
             self.itm_score_pub_.publish(itm_score_msg)
@@ -214,41 +206,37 @@ class RealWorldNode:
         finally:
             self.processing_value = False
 
+    def metric_depth(self, msg):
+        """Convert once before the map and object detector consume the same frame."""
+        try:
+            depth = depth_image(msg, metric=True, max_depth=self.sensor.max_depth)
+            if depth.shape != (self.sensor.height, self.sensor.width):
+                raise ValueError("Depth dimensions do not match the camera configuration")
+            self.depth_pub.publish(image_message(Image, msg.header, depth, "32FC1"))
+        except ValueError as error:
+            rospy.logwarn(str(error))
+
     def label_callback(self, msg):
-        """Handle incoming label messages and update LLM answers if configured."""
-        try:
-            new_label = str(msg.data)
-            if new_label == self.label:
-                return
-            self.label = new_label
-            rospy.loginfo("Received target label: %s", self.label)
-            # If LLM is configured, fetch LLM answer for the new label
+        label = msg.data.strip()
+        if not label or label == self.label:
+            return
+        hints, room, score = [], "everywhere", float(self.config.fallback_threshold)
+        if self.config.use_llm:
             try:
-                self.llm_answer, self.room, self.fusion_score = read_answer(
-                    self.llm_answer_path, self.llm_response_path, self.label, self.llm_client
+                hints, room, score = read_answer(
+                    self.llm_answer_path, self.llm_response_path, label, self.llm_client
                 )
-            except Exception:
-                # Non-fatal: proceed without LLM answer
-                self.llm_answer = []
-                self.room = None
-                self.fusion_score = 0.0
-        except Exception as e:
-            rospy.logerr("label_callback: Error processing label message: %s", e)
+            except Exception as error:
+                rospy.logwarn(f"Using fallback threshold for {label}: {error}")
+        self.llm_answer, self.room, self.fusion_score = hints, room, score
+        self.label = label
+        self.publish_confidence_threshold()
 
-    def odom_callback(self, msg):
-        try:
-            self.robot_odom = msg
-            self.odom_stamp = msg.header.stamp
-            if self.odom_stamp is not None:
-                # self.publish_sensor_pose()
-                self.odom_stamp = None
-            # rospy.loginfo("odom: Received Odometry")
-        except Exception as e:
-            rospy.logerr("odom: Error processing Odometry: %s", e)
-
-    def publish_confidence_threshold(self, event):
+    def publish_confidence_threshold(self, event=None):
+        if self.label is None:
+            return
         confidence_threshold_msg = Float64()
-        confidence_threshold_msg.data = 0.5
+        confidence_threshold_msg.data = float(self.fusion_score)
         self.confidence_threshold_pub_.publish(confidence_threshold_msg)
 
     def run(self):

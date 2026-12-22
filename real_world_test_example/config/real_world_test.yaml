@@ -5,10 +5,13 @@ detector:
     iou_threshold: 0.5
     agnostic_nms: True
 
+# Leave empty for Habitat. For a physical sensor, provide its raw depth topic.
+metric_depth_topic: ""
 use_llm: true
+fallback_threshold: 0.5
 
 llm:
-  llm_answer_path: llm/answers/llm_answer_mp3d.txt
+  llm_answer_path: llm/answers/llm_answer_hm3d.txt
   llm_response_path: llm/answers/llm_response_list.txt
   llm_client:
     llm_client: ollama # deepseek, ollama, or none
@@ -31,6 +34,7 @@ habitat:
           depth_sensor:
             # position: [x, y, z] (y is camera height)
             position: [0.0, 0.88, 0.0]
+            normalize_depth: true
             min_depth: 0.0
             max_depth: 5.0
             hfov: 79
