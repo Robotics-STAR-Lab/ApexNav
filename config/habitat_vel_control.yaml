@@ -55,7 +55,7 @@ detector:
 
 llm:
   use_llm: true
-  llm_answer_path: llm/answers/llm_answer_mp3d.txt
+  llm_answer_path: llm/answers/llm_answer_hm3d.txt
   llm_response_path: llm/answers/llm_response_list.txt
   llm_client:
     llm_client: ollama # local, deepseek, or none
@@ -65,3 +65,4 @@ record_file_name: "record.txt"
 continue_file_name: "continue.txt"
 video_output_path: "videos/ablation_hm3dv2_{split}"
 test_epi_num: 1
+cmd_vel_timeout: 0.5  # seconds without a fresh command

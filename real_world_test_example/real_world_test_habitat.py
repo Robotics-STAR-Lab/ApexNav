@@ -5,12 +5,10 @@ import os
 import sys
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 import numpy as np
-import time
-from cv_bridge import CvBridge
 import message_filters
-from tf_transformations import euler_from_quaternion
+from tf_transformations import quaternion_matrix
 
 import hydra
 from omegaconf import DictConfig
@@ -24,6 +22,7 @@ current_dir = os.path.dirname(os.path.realpath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
 
+from real_world_test_example.camera import depth_image, image_message, rgb_image
 from vlm.utils.get_object_utils import get_object
 from vlm.utils.get_itm_message import get_itm_message_cosine
 from llm.answer_reader.answer_reader import read_answer
@@ -32,23 +31,15 @@ from basic_utils.object_point_cloud_utils.object_point_cloud import (
 )
 
 
-def inverse_habitat_publisher_transform(sensor_pose_msg):
-    """
-    Inverse transform to recover original Habitat gps and compass from ROS sensor_pose.
-    """
+def inverse_habitat_publisher_transform(sensor_pose_msg, height=0.88):
+    """Invert the Habitat optical pose, including tilt and the configured camera offset."""
     pos = sensor_pose_msg.pose.pose.position
     orn = sensor_pose_msg.pose.pose.orientation
-
-    # Invert position transform:
-    gps = np.array([-pos.y, pos.z - 0.88, -pos.x], dtype=np.float32)
-
-    # Invert orientation transform:
-    euler = euler_from_quaternion([orn.x, orn.y, orn.z, orn.w])
-    compass_scalar = euler[2] + np.pi / 2.0
-    # Habitat compass is a single-element array
-    compass = np.array([compass_scalar], dtype=np.float32)
-
-    return gps, compass
+    gps = np.array([-pos.y, pos.z - height, -pos.x], dtype=np.float32)
+    forward = quaternion_matrix([orn.x, orn.y, orn.z, orn.w])[:3, 2]
+    compass = np.array([np.arctan2(forward[1], forward[0])], dtype=np.float32)
+    pitch = np.arctan2(forward[2], np.hypot(forward[0], forward[1]))
+    return gps, compass, pitch
 
 
 class RealWorldNode(Node):
@@ -56,7 +47,16 @@ class RealWorldNode(Node):
         super().__init__('real_world_node')
         self.config = cfg
 
-        self.bridge = CvBridge()
+        self.label = None
+        self.llm_answer = []
+        self.room = "everywhere"
+        self.fusion_score = float(cfg.fallback_threshold)
+        self.processing_detect = False
+        self.processing_value = False
+        self.sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor
+        if (not self.sensor.normalize_depth or self.sensor.min_depth != 0 or
+                not np.isfinite(self.sensor.max_depth) or self.sensor.max_depth <= 0):
+            raise ValueError("Expected normalized depth with min_depth=0 and positive max_depth")
 
         # QoS profile
         qos = QoSProfile(
@@ -75,7 +75,11 @@ class RealWorldNode(Node):
         self.depth_sub_ = message_filters.Subscriber(self, Image, "/habitat/camera_depth", qos_profile=best_effort_qos)
         self.sensor_pose_sub_ = message_filters.Subscriber(self, Odometry, "/habitat/sensor_pose", qos_profile=best_effort_qos)
 
-        self.create_subscription(Odometry, "/habitat/odom", self.odom_callback, qos)
+        if cfg.metric_depth_topic:
+            if self.resolve_topic_name(cfg.metric_depth_topic) == self.resolve_topic_name("/habitat/camera_depth"):
+                raise ValueError("Raw and normalized depth topics must differ")
+            self.depth_pub = self.create_publisher(Image, "/habitat/camera_depth", qos)
+            self.create_subscription(Image, cfg.metric_depth_topic, self.metric_depth, best_effort_qos)
 
         # Configure publishers
         self.confidence_threshold_pub_ = self.create_publisher(
@@ -105,32 +109,21 @@ class RealWorldNode(Node):
         )
         self.sync_value.registerCallback(self.sync_value_callback)
 
-        # Initialize odometry handling
-        self.robot_odom = None
-        self.T_base_camera = None
-        self.odom_stamp = None
-        # Processing flags: ensure we don't start a new processing run
-        # until the previous one finished (rate adapts to available compute)
-        self.processing_detect = False
-        self.processing_value = False
-
         # LLM config (used when label is provided via topic)
         llm_cfg = self.config.llm
         self.llm_answer_path = llm_cfg.llm_answer_path
         self.llm_response_path = llm_cfg.llm_response_path
         self.llm_client = llm_cfg.llm_client
 
-        # Label will be provided via ROS topic `/detector/label` (std_msgs/String)
-        # Initialize empty/defaults; actual values will be set in `label_callback`.
-        self.label = None
-        self.llm_answer = []
-        self.room = None
-        self.fusion_score = 0.0
-
-        # Subscribe to label topic (published by `habitat_trajectory_test.py`)
         self.create_subscription(String, "/detector/label", self.label_callback, 1)
 
+        episode_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, "/detector/episode_label", self.episode_label, episode_qos)
         self.create_timer(1.0, self.publish_confidence_threshold)
+
+    def episode_label(self, msg):
+        if self.label is None:
+            self.label_callback(msg)
 
     def sync_detect_callback(self, rgb_msg, depth_msg, sensor_pose_msg):
         # If a detect run is already in progress, skip this invocation.
@@ -146,18 +139,14 @@ class RealWorldNode(Node):
                 # and allow the next synchronized callback to run.
                 return
 
-            rgb_cv = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="rgb8")
-            depth_img = self.bridge.imgmsg_to_cv2(
-                depth_msg, desired_encoding="passthrough"
-            )
-            transform_depth_img = depth_img.astype(np.float32)
-            depth_cv = np.expand_dims(transform_depth_img, axis=-1)
+            rgb_cv = rgb_image(rgb_msg)
+            depth_cv = depth_image(depth_msg)
 
             cld_with_score_msg = MultipleMasksWithConfidence()
             cld_with_score_msg.point_clouds = []
             cld_with_score_msg.confidence_scores = []
             cld_with_score_msg.label_indices = []
-            self.get_logger().info(f"detect: label: {self.label}")
+            self.get_logger().debug(f"detect: label: {self.label}")
 
             # If label not yet received, skip detection until available
             if self.label is None:
@@ -169,10 +158,11 @@ class RealWorldNode(Node):
             )
 
             # Use inverse transform to recover original Habitat observations format
-            gps, compass = inverse_habitat_publisher_transform(sensor_pose_msg)
+            gps, compass, pitch = inverse_habitat_publisher_transform(sensor_pose_msg, self.sensor.position[1])
 
             observations = {
                 "depth": depth_cv,
+                "camera_pitch": pitch,
                 "gps": gps,
                 "compass": compass,  # Already a numpy array from inverse function
             }
@@ -180,12 +170,14 @@ class RealWorldNode(Node):
             obj_point_cloud_list = get_object_point_cloud(
                 self.config, observations, object_masks_list, self
             )
+            for cloud in obj_point_cloud_list:
+                cloud.header.stamp = depth_msg.header.stamp
             cld_with_score_msg.point_clouds = obj_point_cloud_list
             cld_with_score_msg.confidence_scores = score_list
             cld_with_score_msg.label_indices = label_list
             # Publish the detection image for visualization
             self.detect_img_pub_.publish(
-                self.bridge.cv2_to_imgmsg(detect_img, encoding="rgb8")
+                image_message(Image, rgb_msg.header, detect_img, "rgb8")
             )
 
             # Also publish the detected object clouds with scores so other nodes / RViz can use them
@@ -198,7 +190,7 @@ class RealWorldNode(Node):
 
     def sync_value_callback(self, rgb_msg, depth_msg, sensor_pose_msg):
         # If a value run is already in progress, skip this invocation.
-        if self.processing_value:
+        if self.processing_value or self.label is None:
             return
         self.processing_value = True
         try:
@@ -209,10 +201,10 @@ class RealWorldNode(Node):
                 # If timestamps differ significantly, skip this pair
                 return
 
-            rgb_cv = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="rgb8")
+            rgb_cv = rgb_image(rgb_msg)
 
             cosine = get_itm_message_cosine(rgb_cv, self.label, self.room)
-            self.get_logger().info(f"value: Computed cosine score: {cosine:.3f}")
+            self.get_logger().debug(f"value: Computed cosine score: {cosine:.3f}")
             itm_score_msg = Float64()
             itm_score_msg.data = float(cosine)
             self.itm_score_pub_.publish(itm_score_msg)
@@ -221,39 +213,37 @@ class RealWorldNode(Node):
         finally:
             self.processing_value = False
 
-    def label_callback(self, msg):
-        """Handle incoming label messages and update LLM answers if configured."""
+    def metric_depth(self, msg):
+        """Convert once before the map and object detector consume the same frame."""
         try:
-            new_label = str(msg.data)
-            if new_label == self.label:
-                return
-            self.label = new_label
-            self.get_logger().info(f"Received target label: {self.label}")
-            # If LLM is configured, fetch LLM answer for the new label
-            try:
-                self.llm_answer, self.room, self.fusion_score = read_answer(
-                    self.llm_answer_path, self.llm_response_path, self.label, self.llm_client
-                )
-            except Exception:
-                # Non-fatal: proceed without LLM answer
-                self.llm_answer = []
-                self.room = None
-                self.fusion_score = 0.0
-        except Exception as e:
-            self.get_logger().error(f"label_callback: Error processing label message: {e}")
+            depth = depth_image(msg, metric=True, max_depth=self.sensor.max_depth)
+            if depth.shape != (self.sensor.height, self.sensor.width):
+                raise ValueError("Depth dimensions do not match the camera configuration")
+            self.depth_pub.publish(image_message(Image, msg.header, depth, "32FC1"))
+        except ValueError as error:
+            self.get_logger().warn(str(error))
 
-    def odom_callback(self, msg):
-        try:
-            self.robot_odom = msg
-            self.odom_stamp = msg.header.stamp
-            if self.odom_stamp is not None:
-                self.odom_stamp = None
-        except Exception as e:
-            self.get_logger().error(f"odom: Error processing Odometry: {e}")
+    def label_callback(self, msg):
+        label = msg.data.strip()
+        if not label or label == self.label:
+            return
+        hints, room, score = [], "everywhere", float(self.config.fallback_threshold)
+        if self.config.use_llm:
+            try:
+                hints, room, score = read_answer(
+                    self.llm_answer_path, self.llm_response_path, label, self.llm_client
+                )
+            except Exception as error:
+                self.get_logger().warn(f"Using fallback threshold for {label}: {error}")
+        self.llm_answer, self.room, self.fusion_score = hints, room, score
+        self.label = label
+        self.publish_confidence_threshold()
 
     def publish_confidence_threshold(self):
+        if self.label is None:
+            return
         confidence_threshold_msg = Float64()
-        confidence_threshold_msg.data = 0.5
+        confidence_threshold_msg.data = float(self.fusion_score)
         self.confidence_threshold_pub_.publish(confidence_threshold_msg)
 
     def run(self):
@@ -267,8 +257,6 @@ def main(cfg: DictConfig):
     try:
         node = RealWorldNode(cfg)
         node.run()
-    except Exception as e:
-        print(f"Error: {e}")
     finally:
         rclpy.shutdown()
 

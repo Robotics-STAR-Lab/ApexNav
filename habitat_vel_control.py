@@ -12,10 +12,10 @@ from habitat2ros.habitat_publisher import ROSPublisherNonNode
 from basic_utils.dataset_labels import load_category_aliases, normalize_category
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-from copy import deepcopy
-from std_msgs.msg import Float64, String
-from geometry_msgs.msg import Twist, PoseStamped
+from rclpy.qos import QoSProfile, DurabilityPolicy
+from habitat2ros.motion import VelocityCommand, measured_twist
+from std_msgs.msg import String
+from geometry_msgs.msg import Twist
 import habitat_sim
 from habitat_sim.utils import common as utils
 
@@ -24,73 +24,23 @@ from habitat.config.default_structured_configs import (
     FogOfWarConfig,
     TopDownMapMeasurementConfig,
 )
-from habitat.utils.visualizations.utils import observations_to_image
 
 
 class HabitatVelControlNode(Node):
-    def __init__(self):
-        super().__init__('habitat_ros_publisher')
-
-        # QoS profile
-        qos = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10
-        )
-
-        # State variables
-        self.msg_observations = None
-        self.fusion_score = 0.3
-        self.cmd_vel = 0.0
-        self.cmd_omega = 0.0
-        self.pub_timer = None
-
-        # Publishers
-        self.itm_score_pub = self.create_publisher(Float64, "/blip2/cosine_score", qos)
-        self.confidence_threshold_pub = self.create_publisher(
-            Float64, "/detector/confidence_threshold", qos)
-        self.label_pub = self.create_publisher(String, "/detector/label", 1)
-        self.trigger_pub = self.create_publisher(PoseStamped, "/move_base_simple/goal", qos)
-
-        # ROS Publisher for habitat topics
+    def __init__(self, timeout):
+        super().__init__("habitat_ros_publisher")
+        self.command = VelocityCommand(timeout)
+        self.create_subscription(Twist, "/cmd_vel", self.command.receive, 1)
+        # Retain the default for late subscribers without overwriting manual goals.
+        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.label_pub = self.create_publisher(String, "/detector/episode_label", qos)
         self.ros_pub = ROSPublisherNonNode(self)
-
-        # Subscribers
-        self.create_subscription(Twist, "/cmd_vel", self.cmd_vel_callback, qos)
-
-    def cmd_vel_callback(self, msg):
-        self.cmd_vel = msg.linear.x
-        self.cmd_omega = msg.angular.z
-
-    def publish_observations_callback(self):
-        """Timer callback to publish habitat observations"""
-        if self.msg_observations is None:
-            return
-        tmp = deepcopy(self.msg_observations)
-        self.ros_pub.habitat_publish_ros_topic(tmp)
-        msg = Float64()
-        msg.data = float(self.fusion_score)
-        self.confidence_threshold_pub.publish(msg)
-
-    def start_observation_timer(self):
-        """Start timer for publishing observations"""
-        self.pub_timer = self.create_timer(0.1, self.publish_observations_callback)
-
-    def stop_observation_timer(self):
-        """Stop observation timer"""
-        if self.pub_timer is not None:
-            self.pub_timer.cancel()
-            self.pub_timer = None
 
 
 def signal_handler(sig, frame):
     print("Ctrl+C detected! Shutting down...")
     rclpy.shutdown()
     os._exit(0)
-
-
-def transform_rgb_bgr(image):
-    return image[:, :, [2, 1, 0]]
 
 
 @hydra.main(
@@ -100,7 +50,7 @@ def transform_rgb_bgr(image):
 )
 def main(cfg: DictConfig) -> None:
     rclpy.init()
-    node = HabitatVelControlNode()
+    node = HabitatVelControlNode(cfg.cmd_vel_timeout)
 
     try:
         run_simulation(cfg, node)
@@ -119,13 +69,6 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
 
     cfg = patch_config(cfg)
     env_count = cfg.test_epi_num
-    print(env_count)
-    cfg_rgb_sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.rgb_sensor
-
-    height = cfg_rgb_sensor["height"]
-    width = cfg_rgb_sensor["width"]
-    node.fusion_score = 0.3
-
     # Control-related parameters
     fps = 30.0
     time_step = 1.0 / fps
@@ -161,26 +104,13 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
     vel_control.ang_vel_is_local = True
 
     print("Environment creation successful")
-    while env_count:
+    while env_count > 0:
         env.current_episode = next(env.episode_iterator)
         env_count -= 1
     observations = env.reset()
-    observations["rgb"] = transform_rgb_bgr(observations["rgb"])
-
     agent = sim.agents[0]
-
-    info = env.get_metrics()
-    frame = observations_to_image(observations, info)
-    # cv2.imshow("Observations", frame)
-
-    camera_pitch = 0.0
-    observations["camera_pitch"] = camera_pitch
-    observations["linear_velocity"] = 0.0
-    observations["angular_velocity"] = 0.0
-    node.msg_observations = deepcopy(observations)
-
-    # Start timer for periodic observation publishing
-    node.start_observation_timer()
+    sensor = cfg.habitat.simulator.agents.main_agent.sim_sensors.depth_sensor
+    node.ros_pub.sensor_height = float(sensor.position[1])
 
     print("Agent stepping around inside environment.")
 
@@ -197,7 +127,7 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
     except Exception as e:
         print(f"Failed to publish label: {e}")
 
-    tmp_cnt = 0
+    scan_frames = int(4.0 * fps) + 5
     last_time = node.get_clock().now()
 
     while rclpy.ok() and not env.episode_over:
@@ -206,16 +136,13 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
         # Process ROS callbacks
         rclpy.spin_once(node, timeout_sec=0.0)
 
-        object_mask = np.zeros((height, width), dtype=np.uint8)
-        vel_control.linear_velocity = np.array([0.0, 0.0, 0.0])  # y+ None x-
-        vel_control.angular_velocity = np.array([0.0, 0.0, 0.0])
-        node.stop_observation_timer()
+        cmd_vel, cmd_omega = node.command.read()
+        vel_control.linear_velocity = np.array([0.0, 0.0, -cmd_vel])
+        vel_control.angular_velocity = np.array([0.0, cmd_omega, 0.0])
 
-        vel_control.linear_velocity = np.array([0.0, 0.0, -node.cmd_vel])
-        vel_control.angular_velocity = np.array([0.0, node.cmd_omega, 0.0])
-
-        tmp_cnt += 1
-        if tmp_cnt >= 1 and tmp_cnt <= 4.0 * fps + 5:
+        # The initial sweep must yield to the first external command, including stop.
+        if scan_frames and node.command.sample is None:
+            scan_frames -= 1
             vel_control.angular_velocity = np.array([0.0, np.pi / 2.0, 0.0])
 
         agent_state = agent.state
@@ -238,31 +165,13 @@ def run_simulation(cfg: DictConfig, node: HabitatVelControlNode):
             node.get_logger().info(f"I'm finding {label}")
             last_time = current_time
 
+        previous = observations
         observations = env.step(HabitatSimActions.move_forward)
-
-        habitat_env_time = node.get_clock().now() - loop_begin_time
-
-        info = env.get_metrics()
-
-        observations["camera_pitch"] = camera_pitch
-        observations["linear_velocity"] = node.cmd_vel
-        observations["angular_velocity"] = node.cmd_omega
+        vx, vy, omega = measured_twist(previous, observations, time_step)
+        observations.update(camera_pitch=0.0, linear_velocity=vx,
+                            lateral_velocity=vy, angular_velocity=omega)
         node.ros_pub.habitat_publish_ros_topic(observations)
-        msg = Float64()
-        msg.data = 0.5
-        node.confidence_threshold_pub.publish(msg)
-
-        # Republish label periodically so late-joining nodes can receive it
-        label_msg = String()
-        label_msg.data = label
-        node.label_pub.publish(label_msg)
-
-        observations["rgb"] = transform_rgb_bgr(observations["rgb"])
-        del observations["camera_pitch"]
-        del observations["linear_velocity"]
-        del observations["angular_velocity"]
-        frame = observations_to_image(observations, info)
-
+        habitat_env_time = node.get_clock().now() - loop_begin_time
         habitat_env_time_sec = habitat_env_time.nanoseconds / 1e9
         if habitat_env_time_sec >= time_step:
             print(
