@@ -46,7 +46,7 @@ class ROSPublisherNonNode:
         rgb_msg.header.frame_id = "camera_optical"
         self.rgb_pub.publish(rgb_msg)
 
-    def publish_robot_odom(self, ros_time, gps, compass):
+    def publish_robot_odom(self, ros_time, gps, compass, vx=0.0, vy=0.0, omega=0.0):
         yaw = float(np.asarray(compass).item())
         odom = Odometry()
         odom.header.stamp = ros_time
@@ -56,6 +56,9 @@ class ROSPublisherNonNode:
             position=Point(x=float(-gps[2]), y=float(-gps[0]), z=float(gps[1])),
             orientation=_quat_from_array(quaternion_from_euler(0, 0, yaw)),
         )
+        odom.twist.twist.linear.x = float(vx)
+        odom.twist.twist.linear.y = float(vy)
+        odom.twist.twist.angular.z = float(omega)
         self.odom_pub.publish(odom)
 
     def publish_camera_odom(self, ros_time, gps, compass, pitch):
@@ -83,7 +86,10 @@ class ROSPublisherNonNode:
         self.publish_depth(ros_time, depth_image)
         self.publish_camera_odom(ros_time, gps, compass, camera_pitch)
         self.publish_rgb(ros_time, rgb_image)
-        self.publish_robot_odom(ros_time, gps, compass)
+        self.publish_robot_odom(
+            ros_time, gps, compass, observations.get("linear_velocity", 0.0),
+            observations.get("lateral_velocity", 0.0), observations.get("angular_velocity", 0.0),
+        )
         return ros_time
 
 

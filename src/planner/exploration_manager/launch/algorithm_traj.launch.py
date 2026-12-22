@@ -26,7 +26,7 @@ def generate_launch_description():
     cx_arg = DeclareLaunchArgument('cx_', default_value='320.0')
     cy_arg = DeclareLaunchArgument('cy_', default_value='240.0')
     fx_arg = DeclareLaunchArgument('fx_', default_value='388.1910413097385')
-    fy_arg = DeclareLaunchArgument('fy_', default_value='422.0475153598262')
+    fy_arg = DeclareLaunchArgument('fy_', default_value='388.1910413097385')
     is_real_world_arg = DeclareLaunchArgument('is_real_world_', default_value='false')
 
     # Load trajectory planning parameters
@@ -71,7 +71,7 @@ def generate_launch_description():
                 'map_ros/cy': LaunchConfiguration('cy_'),
                 'map_ros/fx': LaunchConfiguration('fx_'),
                 'map_ros/fy': LaunchConfiguration('fy_'),
-                'map_ros/depth_filter_maxdist': 4.99,
+                'map_ros/depth_filter_maxdist': 5.0,
                 'map_ros/depth_filter_mindist': 0.0,
                 'map_ros/depth_filter_margin': 2,
                 'map_ros/filter_min_height': 0.28,

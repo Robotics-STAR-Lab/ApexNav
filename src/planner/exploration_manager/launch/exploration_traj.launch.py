@@ -50,7 +50,7 @@ def generate_launch_description():
     cx_arg = DeclareLaunchArgument('cx', default_value='320.0')
     cy_arg = DeclareLaunchArgument('cy', default_value='240.0')
     fx_arg = DeclareLaunchArgument('fx', default_value='388.1910413097385')
-    fy_arg = DeclareLaunchArgument('fy', default_value='422.0475153598262')
+    fy_arg = DeclareLaunchArgument('fy', default_value='388.1910413097385')
 
     # Include algorithm_traj launch file
     algorithm_traj_launch = IncludeLaunchDescription(

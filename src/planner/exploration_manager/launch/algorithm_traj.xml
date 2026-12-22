@@ -48,7 +48,7 @@
         <param name="map_ros/cy" value="$(arg cy_)"/>
         <param name="map_ros/fx" value="$(arg fx_)"/>
         <param name="map_ros/fy" value="$(arg fy_)"/>
-        <param name="map_ros/depth_filter_maxdist" value="4.99"/>
+        <param name="map_ros/depth_filter_maxdist" value="5.0"/>
         <param name="map_ros/depth_filter_mindist" value="0.0"/>
         <param name="map_ros/depth_filter_margin" value="2"/>
         <param name="map_ros/filter_min_height" value="0.28"/>

@@ -34,7 +34,7 @@
     <arg name="cx_" value="320"/>
     <arg name="cy_" value="240"/>
     <arg name="fx_" value="388.1910413097385"/>
-    <arg name="fy_" value="422.0475153598262"/>
+    <arg name="fy_" value="388.1910413097385"/>
   </include>
 
   <!-- Trajectory server for real robot control -->
